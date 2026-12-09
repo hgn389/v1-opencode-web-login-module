@@ -79,20 +79,25 @@ async function fixture(t) {
   };
 }
 
-test('provider transfer has its own authenticated administration page after blacklist', async t => {
+test('general settings groups the authenticated administration panels', async t => {
   const f = await fixture(t);
   const anonymous = await fetch(f.origin + '/web-login/transfer', { redirect: 'manual' });
   assert.equal(anonymous.status, 401);
-  const response = await fetch(f.origin + '/web-login/transfer', { headers: { cookie: f.cookie } });
+  const response = await fetch(f.origin + '/web-login/general', { headers: { cookie: f.cookie } });
   assert.equal(response.status, 200);
   assert.match(response.headers.get('content-security-policy'), /frame-ancestors 'self'/);
+  const ssl = await fetch(f.origin + '/web-login/ssl', { headers: { cookie: f.cookie } });
+  assert.equal(ssl.status, 200);
+  const connect = ssl.headers.get('content-security-policy').split(';').map(value => value.trim()).find(value => value.startsWith('connect-src '));
+  assert.match(connect, /^connect-src 'self'( https:\/\/\d{1,3}(?:\.\d{1,3}){3})*$/);
   const html = await response.text();
-  assert.match(html, /href="\/web-login\/blacklist">IP Blacklist<\/a><a href="\/web-login\/transfer">Import \/ Export JSON/);
+  assert.match(html, /href="\/web-login\/general">General settings/);
+  assert.deepEqual([...html.matchAll(/<details name="general-settings" data-page="([^"]+)"/g)].map(match => match[1]), ['blacklist', 'transfer', 'updates', 'opencode', 'ssl']);
   assert.match(html, /<section id="transfer-page" hidden>[\s\S]*id="provider-backup"/);
   assert(!html.slice(html.indexOf('<section id="providers-page"'), html.indexOf('<section id="transfer-page"')).includes('id="provider-backup"'));
   assert.match(html, /id="provider-import-sample"/);
   const scriptResponse = await fetch(f.origin + '/web-login/settings-hook.js', { headers: { cookie: f.cookie } });
-  assert.match(await scriptResponse.text(), /\['blacklist', 'IP Blacklist'\], \['transfer', 'Import \/ Export JSON'\]/);
+  assert.match(await scriptResponse.text(), /\['general', 'General settings'\]/);
 });
 
 test('provider transfer HTTP forwards explicit export secret consent and import keys with exact operation payloads', async t => {

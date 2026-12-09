@@ -17,7 +17,7 @@ function preferenceCookie(name) {
 }
 function preferred() {
   if (!modulePage) { const code = normalize(document.documentElement.lang); if (code) return code; }
-  try { if (window.parent !== window && window.parent.location.origin === location.origin && window.parent.WebLoginI18n?.locale) return window.parent.WebLoginI18n.locale; } catch { /* Standalone and cross-origin embedding use local preferences. */ }
+  try { if (window.parent !== window && window.parent.location.origin === location.origin && window.parent.WebLoginI18n?.locale) return window.parent.WebLoginI18n.locale; } catch {}
   for (const name of ['oc_locale', 'web_login_locale']) { const code = normalize(preferenceCookie(name)); if (code) return code; }
   try {
     for (const key of ['opencode.global.dat:language', 'opencode.language', 'language']) {
@@ -25,7 +25,7 @@ function preferred() {
       if (!value) continue;
       try { const parsed = JSON.parse(value), code = normalize(typeof parsed === 'string' ? parsed : parsed?.locale); if (code) return code; } catch { const code = normalize(value); if (code) return code; }
     }
-  } catch { /* Language selection also works when browser storage is disabled. */ }
+  } catch {}
   if (manualLocale) return manualLocale;
   for (const value of navigator.languages || [navigator.language]) { const code = normalize(value); if (code) return code; }
   return normalize(document.documentElement.lang) || 'en';
@@ -53,7 +53,6 @@ function bind(element, value, attribute, key = false) {
   const slots = bound.get(element) || new Map(), slot = attribute || 'text';
   const previous = slots.get(slot); if (previous) bindings.delete(previous);
   const binding = { element, source: value, attribute, key }; slots.set(slot, binding); bound.set(element, slots); bindings.add(binding);
-  // Detached controls are translated before insertion and retained for the next language change.
   const translated = key ? translator.key(value) : translator.t(typeof value === 'function' ? value() : value);
   if (attribute) element.setAttribute(attribute, translated);
   else { element.textContent = translated; binding.node = element.firstChild || element.appendChild(document.createTextNode('')); }
@@ -86,7 +85,7 @@ function select(code) {
   manualLocale = code;
   const secure = location.protocol === 'https:' ? '; Secure' : '';
   for (const name of ['oc_locale', 'web_login_locale']) document.cookie = `${name}=${encodeURIComponent(code)}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
-  try { localStorage.setItem('opencode.global.dat:language', JSON.stringify({ locale: code })); } catch { /* Cookies or the current page still retain the choice. */ }
+  try { localStorage.setItem('opencode.global.dat:language', JSON.stringify({ locale: code })); } catch {}
   return change(code);
 }
 export const i18n = {

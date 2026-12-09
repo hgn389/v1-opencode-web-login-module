@@ -4,14 +4,51 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
 (() => {
   'use strict';
   if (window.parent !== window && window.frameElement?.closest('.web-login-dialog')) document.documentElement.dataset.embedded = 'true';
+  if (location.pathname === '/web-login/general') {
+    const general = document.querySelector('#general-page');
+    general.hidden = false;
+    i18n.text(document.querySelector('title'), () => 'General settings · OpenCode');
+    const panels = [...general.querySelectorAll('details')];
+    for (const panel of panels) panel.addEventListener('toggle', () => {
+      if (!panel.open) return;
+      for (const other of panels) if (other !== panel) other.open = false;
+      if (panel.querySelector('iframe')) return;
+      const frame = document.createElement('iframe');
+      frame.title = panel.querySelector('summary').textContent;
+      frame.src = '/web-login/' + panel.dataset.page + '?embedded=1&panel=1';
+      frame.addEventListener('load', () => {
+        const main = frame.contentDocument?.querySelector('main');
+        if (main) new ResizeObserver(() => {
+          if (panel.open) frame.style.height = Math.ceil(main.getBoundingClientRect().height) + 'px';
+        }).observe(main);
+        frame.contentWindow.postMessage({ type: 'web-login-language', locale: i18n.locale }, location.origin);
+      });
+      panel.append(frame);
+    });
+    i18n.subscribe(locale => {
+      for (const frame of general.querySelectorAll('iframe')) frame.contentWindow.postMessage({ type: 'web-login-language', locale }, location.origin);
+    });
+    window.addEventListener('message', event => {
+      if (window.parent === window || event.origin !== location.origin) return;
+      const panel = panels.find(item => item.querySelector('iframe')?.contentWindow === event.source);
+      if (!panel) return;
+      if (event.data?.type === 'web-login-close' || (panel.dataset.page === 'transfer' && event.data?.type === 'web-login-provider-pending')) window.parent.postMessage(event.data, location.origin);
+    });
+    document.addEventListener('keydown', event => {
+      if (event.key === 'Escape' && window.parent !== window) window.parent.postMessage({ type: 'web-login-close' }, location.origin);
+    });
+    return;
+  }
+  if (new URLSearchParams(location.search).get('panel') === '1') document.documentElement.dataset.panel = 'true';
   const notice = document.querySelector('#notice');
+  const sslPage = location.pathname.endsWith('/ssl');
   const passwordPage = location.pathname.endsWith('/password');
   const nativePage = location.pathname.endsWith('/opencode');
    const transferPage = location.pathname.endsWith('/transfer');
    const providersPage = location.pathname.endsWith('/providers') || transferPage;
   const blacklistPage = location.pathname.endsWith('/blacklist');
-   document.querySelector(transferPage ? '#transfer-page' : blacklistPage ? '#blacklist-page' : passwordPage ? '#password-page' : nativePage ? '#opencode-page' : providersPage ? '#providers-page' : '#updates-page').hidden = false;
-   i18n.text(document.querySelector('title'), () => (transferPage ? 'Import / Export JSON' : blacklistPage ? 'IP Blacklist' : i18n.t(passwordPage ? 'Đổi mật khẩu' : nativePage ? 'Update & Downgrade' : providersPage ? 'Nhà cung cấp tùy chỉnh' : 'Cập nhật Web Login Module')) + ' · OpenCode');
+   document.querySelector(sslPage ? '#ssl-page' : transferPage ? '#transfer-page' : blacklistPage ? '#blacklist-page' : passwordPage ? '#password-page' : nativePage ? '#opencode-page' : providersPage ? '#providers-page' : '#updates-page').hidden = false;
+   i18n.text(document.querySelector('title'), () => (sslPage ? 'SSL' : transferPage ? 'Import / Export JSON' : blacklistPage ? 'IP Blacklist' : i18n.t(passwordPage ? 'Đổi mật khẩu' : nativePage ? 'Update & Downgrade' : providersPage ? 'Nhà cung cấp tùy chỉnh' : 'Cập nhật Web Login Module')) + ' · OpenCode');
   document.querySelectorAll('form button, #check-update, #native-check').forEach(button => { button.disabled = true; });
   let csrf, busy = false, available = false, timer, reconnecting = false, watchingJob = false, nativeInfo, nativeLocked;
   let blacklistPageNumber = 1, blacklistTotal = 0, blacklistPageSize = 50, blacklistLoading = false, blacklistRefreshPending = false, blacklistSearchTimer;
@@ -54,6 +91,65 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     }
     if (!response.ok) throw Object.assign(new Error(data.message || 'Không xử lý được yêu cầu.'), { status: response.status });
     return data;
+  }
+  if (sslPage) {
+    const form = document.querySelector('#ssl-form');
+    const ip = form.elements.ip;
+    const output = document.querySelector('#ssl-status');
+    const button = form.querySelector('button');
+    const link = document.querySelector('#ssl-url');
+    function showLink(address) {
+      link.href = 'https://' + address + '/login';
+      link.textContent = link.href;
+      link.hidden = false;
+    }
+    let switching = false;
+    async function followHTTPS(address) {
+      const target = 'https://' + address;
+      if (switching || location.origin === target) return;
+      switching = true;
+      const deadline = Date.now() + 600000;
+      while (switching && Date.now() < deadline) {
+        try {
+          const ready = await fetch(target + '/login/https-ready', {
+            credentials: 'omit', redirect: 'error', cache: 'no-store', signal: AbortSignal.timeout(3000),
+          });
+          if (switching && ready.status === 204) { window.top.location.replace(target + '/'); return; }
+        } catch { /* The proxy may be restarting. */ }
+        await new Promise(resolve => setTimeout(resolve, 2500));
+      }
+      switching = false;
+    }
+    async function loadSSL() {
+      try {
+        const data = await call('ssl-status');
+        csrf = data.csrf;
+        const selected = ip.value;
+        ip.replaceChildren(...(data.ips || []).map(address => new Option(address, address)));
+        if (data.ips?.includes(selected)) ip.value = selected;
+        button.disabled = !data.ready || !ip.value || data.busy;
+        output.textContent = [data.job?.message, data.expiry && 'Chứng chỉ hết hạn ' + new Date(data.expiry).toLocaleString(),
+          !data.ready && 'Cần nginx đang chạy và Certbot 5.4 trở lên.', !ip.value && 'Máy chủ chưa có IPv4 công khai.'].filter(Boolean).join(' ');
+        if (data.job?.ip && ['starting','running','succeeded'].includes(data.job.phase)) showLink(data.job.ip);
+        if (data.job?.phase === 'failed') { switching = false; link.hidden = true; }
+        if (data.busy) setTimeout(loadSSL, 3500);
+      } catch (error) { button.disabled = true; output.textContent = link.hidden ? error.message : 'Đang chờ HTTPS. Trang sẽ tự chuyển khi kết nối sẵn sàng.'; }
+    }
+    form.addEventListener('submit', async event => {
+      event.preventDefault();
+      if (button.disabled || !form.elements.agree.checked) return;
+      button.disabled = true;
+      try {
+        csrf = (await call('ssl-status')).csrf;
+        const result = await call('ssl-issue', { ip: ip.value, agree: true });
+        output.textContent = result.message;
+        showLink(ip.value);
+        followHTTPS(ip.value);
+        setTimeout(loadSSL, 2500);
+      } catch (error) { output.textContent = error.message; button.disabled = false; }
+    });
+    loadSSL();
+    return;
   }
   function lockBlacklist() {
     document.querySelectorAll('#blacklist-page button').forEach(button => { button.disabled = busy || blacklistLoading; });
@@ -310,7 +406,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
       visibilityCatalogKey = key;
       renderVisibilityModels(providers);
     } else {
-      try { syncVisibilityCheckboxes(); } catch { /* Keep the current controls when storage is temporarily unavailable. */ }
+      try { syncVisibilityCheckboxes(); } catch {}
     }
   }
   function renderVisibilityModels(providers) {
@@ -377,7 +473,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
   });
   window.addEventListener('storage', event => {
     if (providersPage && (event.key === modelPreferenceKey || event.key === null)) {
-      try { syncVisibilityCheckboxes(); } catch { /* Do not replace preferences from an invalid storage event. */ }
+      try { syncVisibilityCheckboxes(); } catch {}
     }
   });
   function renderProviders() {
@@ -464,7 +560,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
         providerForm.elements.acknowledge.checked = false;
         if (field === 'id') {
           i18n.attr(checkbox, 'aria-label', () => (`Chọn model ${input.value || i18n.t('mới')}`));
-          // Renaming creates a new model; require an explicit visibility choice again.
+          // A renamed model needs a new visibility choice.
            visibility.checked = savedModelVisible(input.value.trim());
            delete row.dataset.visibilityChanged;
            labelVisibility();
@@ -496,7 +592,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     providerForm.elements.acknowledge.checked = false; lockProvider(); modelCount();
   }
   function savedModelVisible(id) {
-    // Newly scanned/added IDs stay hidden until their switch is enabled, even if an old preference exists.
+    // Keep new models hidden even if an old preference matches their ID.
     return Boolean(selectedProviderId && providerData?.providers?.find(provider => provider.id === selectedProviderId)?.models?.some(model => model.id === id) && modelVisible(modelPreferences, selectedProviderId, id));
   }
   function fillProvider(id) {
@@ -517,7 +613,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
   }
   function httpConfirmation() {
     let insecure = false;
-    try { insecure = new URL(providerForm.elements.baseURL.value.trim()).protocol === 'http:'; } catch { /* URL validation runs before requests. */ }
+    try { insecure = new URL(providerForm.elements.baseURL.value.trim()).protocol === 'http:'; } catch {}
     document.querySelector('#provider-http').hidden = !insecure; providerForm.elements.allowHttp.required = insecure;
   }
   document.querySelector('#provider-add-model').addEventListener('click', () => { if (modelRows().length < maximumProviderModels) modelRow(); providerForm.elements.acknowledge.checked = false; lockProvider(); modelCount(); });
@@ -621,7 +717,6 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     if (!remove && !fields.provider.models.length) { message('Hãy chọn ít nhất một model trước khi lưu nhà cung cấp.'); return; }
     busy = true; providerSubmitting = true; lockProvider();
     try {
-      // Reject unavailable/malformed browser preferences before changing server configuration.
       try { readModelPreferences(localStorage); }
       catch { throw new Error('Không truy cập được bộ nhớ trình duyệt. Hãy cho phép lưu trữ rồi thử lại.'); }
       await refresh();
@@ -721,7 +816,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
       if (!available || providerLocked || !providerData?.supported) throw new Error('Providers unavailable.');
       const summary = validateProviderBackup(providerImportBackup);
       if (!confirm(`Import this file: ${summary}?\n\nAPI keys in JSON are plaintext secrets. HTTP endpoints may send keys unencrypted. Existing IDs will not be overwritten.\n\nI have saved my work and acknowledge reloading OpenCode configuration; pending approval requests may be canceled.`)) return;
-      // HTTP consent is granted by the fresh confirmation above, not by the file alone.
+      // The imported file cannot grant HTTP consent.
       const providers = providerImportBackup.providers.map(provider => ({ ...provider, allowHttp: new URL(provider.baseURL).protocol === 'http:' }));
       const data = await call('provider-import', { revision: providerData.revision, acknowledge: true, providers });
       watchingJob = true; providerImportPending = true;

@@ -3,7 +3,9 @@
 A standalone login and security gateway in front of OpenCode. It connects to the OpenCode HTTP API without modifying OpenCode's source files. The systemd installer also enables a separate privileged administration service.
 
 Repository: [hgn389/v1-opencode-web-login-module](https://github.com/hgn389/v1-opencode-web-login-module).
-Current package version: **1.0.1**.
+Current package version: **1.1.0**.
+
+Version 1.1.0 adds managed HTTPS for public IPv4 addresses through the CLI and web administration, including automatic renewal and browser redirection after issuance. General settings groups administration tools into an exclusive accordion. The settings dialog scales to 80% on wide screens and uses narrow margins on tablets and phones.
 
 Version 1.0.1 restarts OpenCode only once when importing multiple providers on v1, then verifies the full batch. Rollback also restarts only once.
 
@@ -84,7 +86,7 @@ For direct LAN access, bind `--host` to the server's LAN IP and restrict the fir
 
 ## Nginx And HTTPS
 
-Nginx and certificate provisioning are separate administrator tasks, not performed by this module. Point DNS at your server, install nginx, obtain a certificate using your chosen ACME client, and configure a dedicated virtual host. Keep gateway and backend ports private.
+For a DNS name or an existing certificate, configure nginx and your certificate separately. The module can also issue and renew a Let's Encrypt certificate directly for a public IPv4 address.
 
 For a same-host reverse proxy, include these options when installing or reinstalling:
 
@@ -128,18 +130,29 @@ server {
 
 This example overwrites client-supplied forwarding headers at the first trusted proxy. For multiple proxies, explicitly validate the forwarding chain and trust only controlled IPs/CIDRs. Test with `sudo nginx -t` before reloading nginx. Check external client IP handling, login, SSE and WebSockets before exposing the service.
 
-### Optional IP Certificates
+### Managed HTTPS For A Public IPv4 Address
 
-A domain is not mandatory if you obtain a publicly trusted certificate for your public IP. With Let's Encrypt, use **Certbot 5.4 or newer**, an IP identifier and the **shortlived** profile. For example, where supported by the installed Certbot and ACME service:
+Install **Certbot 5.4 or newer** and start `nginx.service` with `/etc/nginx/conf.d/*.conf` enabled. The CLI and web administration look for Certbot in `/snap/bin`, `/opt/certbot/bin` and `/usr/bin`, in that order. Use `--certbot /absolute/path/to/certbot` for another installation. Assign the public IPv4 address to the server, allow inbound TCP on ports 80 and 443, and use an IP and ports available for a dedicated nginx site. Port 80 must stay reachable for HTTP-01 renewal.
+
+In the web interface, open **General settings → SSL**, select a public IPv4 address and confirm the subscriber agreement to start issuance. The panel shows certificate expiry and the HTTPS login URL. For CLI use, run the following after installing the managed gateway. Replace `YOUR_PUBLIC_IPV4` with the address shown on the server. Use `--name` if the gateway was installed under a custom service name.
 
 ```sh
-sudo certbot certonly --webroot -w /var/www/acme \
-  --ip-address YOUR_PUBLIC_IP --required-profile shortlived
+sudo node bin/opencode-web-login.mjs tls issue --ip YOUR_PUBLIC_IPV4 --dry-run
+sudo node bin/opencode-web-login.mjs tls issue --ip YOUR_PUBLIC_IPV4 --agree-tos
 ```
 
-Create and serve that webroot on port 80 at `/.well-known/acme-challenge/` before requesting the certificate; preserve that location outside the HTTP-to-HTTPS redirect. Use the actual certificate paths printed by Certbot, configure nginx for that IP, and set the module's public origin to `https://YOUR_PUBLIC_IP`. The example does not configure IPv6 listeners or the ACME location for you.
+Use `--agree-tos` only after accepting the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/). Issued certificates appear in public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/). Add `--email ADDRESS` to provide an account contact.
 
-Short-lived IP certificates require **automatic renewal**. Enable and verify the Certbot renewal timer or equivalent scheduler, arrange an nginx reload deploy hook, and test `certbot renew --dry-run`. Monitor expiry and renewal failures. An IP certificate does not make plain HTTP safe, and private/LAN IPs are not publicly certifiable this way.
+The command configures nginx to serve the ACME challenge, requests a short-lived IP certificate, and moves the gateway to loopback. Use `https://YOUR_PUBLIC_IPV4/login` after the gateway restarts. HTTP on port 80 redirects to HTTPS outside the challenge path. Changing the origin requires users to sign in again.
+
+The systemd timer checks every hour and Certbot reloads nginx after renewal. For the default installation name and Certbot path, verify the schedule and test renewal with:
+
+```sh
+systemctl list-timers opencode-login-ip-renew.timer
+sudo /snap/bin/certbot renew --cert-name opencode-login-ip --dry-run
+```
+
+The command is intended for a single managed gateway on the IP. For an existing custom origin, proxy configuration, or IPv6 setup, use the matching nginx and certificate configuration for that deployment.
 
 ## Web Administration
 
@@ -164,7 +177,7 @@ Custom provider discovery sends a Bearer key only to the configured endpoint, do
 
 The provider editor supports deleting selected models and switching visibility for selected models in bulk. The visibility list also has a switch for each provider and uses page scrolling rather than a nested scrolling area.
 
-The Import / Export JSON tab follows IP Blacklist. Exports omit API keys unless explicitly included; JSON containing keys is a plaintext secret and must be kept private. Imports add new provider IDs without overwriting existing ones. Download the sample JSON for the expected structure, then replace its example provider and model values before importing.
+General settings groups IP Blacklist, Import / Export JSON, Update Web Login Module and Update & Downgrade into an accordion at `/web-login/general`. Exports omit API keys unless explicitly included; JSON containing keys is a plaintext secret and must be kept private. Imports add new provider IDs without overwriting existing ones. Download the sample JSON for the expected structure, then replace its example provider and model values before importing.
 
 ## Security And Operations
 
@@ -210,8 +223,8 @@ git diff --check
 The packaging command runs `npm pack --ignore-scripts`, validates the entire archive through the real updater (including exact runtime manifest, package identity and dependency locks), then writes:
 
 ```text
-v1-opencode-web-login-module-1.0.1.tgz
-v1-opencode-web-login-module-1.0.1.tgz.sha256
+v1-opencode-web-login-module-1.1.0.tgz
+v1-opencode-web-login-module-1.1.0.tgz.sha256
 ```
 
 Only files in the updater allowlist may appear. Tests, packaging scripts, repository metadata and operational state are excluded. The README, font and existing license notices remain included. Dependencies are fetched from npm at installation, not bundled from local `node_modules`.
@@ -221,8 +234,8 @@ Publication is a separate, explicitly authorized step: create a matching version
 After an authorized release exists, users can download both attachments from the repository's release page and verify before installation:
 
 ```sh
-sha256sum --check v1-opencode-web-login-module-1.0.1.tgz.sha256
-sudo npm install -g --ignore-scripts ./v1-opencode-web-login-module-1.0.1.tgz
+sha256sum --check v1-opencode-web-login-module-1.1.0.tgz.sha256
+sudo npm install -g --ignore-scripts ./v1-opencode-web-login-module-1.1.0.tgz
 opencode-web-login --help
 ```
 

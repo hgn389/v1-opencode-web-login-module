@@ -236,7 +236,7 @@ for (const scenario of [null, 'install', 'health', 'recovery', 'preflight', 'sym
   } finally {
     if (downgrade) {
       rmSync(`/etc/systemd/system/${f.config.backendService}.d/96-web-login-manual-version.conf`, { force: true });
-      // Remove only the empty fixture directory; never recursively remove service configuration.
+      // Remove the fixture directory only if it is empty.
       try { rmdirSync(`/etc/systemd/system/${f.config.backendService}.d`); } catch {}
     }
     process.exitCode = 0; f.close();

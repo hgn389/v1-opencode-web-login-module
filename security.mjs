@@ -62,7 +62,7 @@ export class SecurityStore {
   }
 
   unblock(ip, updated) {
-    // Do not remove a newer block while an administrator is viewing an old row.
+    // A stale row must leave a newer block intact.
     return this.db.prepare('DELETE FROM login_ips WHERE ip = ? AND blocked = 1 AND updated = ?').run(ip, updated).changes > 0;
   }
 

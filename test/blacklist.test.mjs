@@ -93,7 +93,6 @@ async function fixture(t) {
   await new Promise(resolve => reserve.close(resolve));
   const origin = `http://127.0.0.1:${port}`;
   const database = join(directory, 'security.sqlite');
-  // Like the provider API tests, seed a real persisted session without an admin helper.
   const gateway = createLoginServer({ port, backendPort: backend.address().port, statePath: database });
   t.after(() => gateway.close());
   const store = new SecurityStore(database);

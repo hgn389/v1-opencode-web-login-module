@@ -1,3 +1,5 @@
+import { defaultCertbot, issueIPCertificate } from './install.mjs';
+import { X509Certificate } from 'node:crypto';
 import http from 'node:http';
 import { readFileSync, writeFileSync, mkdirSync, chmodSync, lstatSync, existsSync, renameSync, rmSync, mkdtempSync, readlinkSync, readdirSync, copyFileSync, chownSync, symlinkSync, openSync, closeSync, fstatSync, constants } from 'node:fs';
 import { dirname, join, isAbsolute, resolve, relative } from 'node:path';
@@ -6,7 +8,7 @@ import { execFileSync, execFile } from 'node:child_process';
 import { createHash, timingSafeEqual, randomBytes } from 'node:crypto';
 import { readResponse, backendInfo } from './http-client.mjs';
 import { latestRelease, download, extractPackage, compareVersions, moduleFiles, repository, latestOpenCode, openCodeRelease, openCodeVersions, downloadOpenCode, validateOpenCodePackage, openCodePackage, openCodePlatforms, legacyOpenCodePackage, legacyOpenCodePlatforms, packageForOpenCode, supportedOpenCodeVersion, versionParts } from './update.mjs';
-import { normalizeConfig } from './config.mjs';
+import { normalizeConfig, publicIPv4Addresses } from './config.mjs';
 import { parse, parseTree, modify, applyEdits } from 'jsonc-parser';
 import { maximumProviderModels, providerFailure, providerText, providerConnection, validModelID, fetchProviderModels } from './provider-models.mjs';
 
@@ -231,9 +233,9 @@ function providerFileUnlocked(context, request) {
   git(['add', '--', snapshotName]); const tree = git(['write-tree']); git(['update-ref', `refs/snapshots/${snapshotName}`, tree]);
   if (revision(providerRead(file)?.content.toString('utf8') || '{}\n') !== request.revision) throw providerFailure(409, 'Cấu hình vừa thay đổi ở nơi khác. Chưa ghi thay đổi mới.');
   try {
-    // A new immutable file keeps a changed endpoint from briefly reading the previous provider's key.
+    // Use a new key file so a URL change cannot reuse the old key.
     for (const key of newKeys.values()) writeFileSync(key.file, key.value, { mode: 0o600, flag: 'wx' });
-    // Retain removed key files in the private directory: another manually configured provider may reference one.
+    // Other providers may still reference old key files.
     atomic(file, updated, 0o600);
   } catch {
     for (const entry of entries) {
@@ -341,7 +343,7 @@ async function providerReload(config, id, models, remove, baseURL, major) {
   } else {
     let ready = false;
     for (let attempt = 0; attempt < 10 && !ready; attempt++) {
-      try { ready = (await backendInfo(config.gateway, headers.authorization, { timeout: 1500 })).major === 1; } catch { /* wait for listen */ }
+      try { ready = (await backendInfo(config.gateway, headers.authorization, { timeout: 1500 })).major === 1; } catch {}
       if (!ready) await pause(200);
     }
     if (!ready) throw new Error('OpenCode v1 did not restart');
@@ -503,7 +505,7 @@ export async function rotatePassword(config, password, { run = command, probe = 
       try {
         const response = await backendInfo(config.gateway, 'Basic ' + Buffer.from(username + ':' + password).toString('base64'), { probe, timeout: 1000 });
         if (response.status === 200) { ready = true; break; }
-      } catch { /* The backend may still be starting. */ }
+      } catch {}
       await pause(1000);
     }
     if (!ready) throw new Error('Backend did not accept new password');
@@ -580,6 +582,26 @@ export async function inspectOpenCode(config) {
   }
 }
 
+function tlsToolsReady() {
+  return Boolean(defaultCertbot()) && existsSync('/usr/sbin/nginx') &&
+    command('systemctl', ['show', 'nginx.service', '-p', 'ActiveState', '--value']) === 'active';
+}
+
+async function applyTLS(config) {
+  const file = join(paths(config).state, 'job.json');
+  const job = json(file, null);
+  if (job?.type !== 'ssl' || job.phase !== 'starting' || job.agree !== true) throw new Error('Invalid SSL job');
+  const finish = (phase, message) => atomic(file, JSON.stringify({ ...job, phase, message, updated: Date.now() }));
+  try {
+    await issueIPCertificate(['issue', '--name', config.name, '--ip', job.ip, '--agree-tos']);
+    finish('succeeded', 'Đã bật HTTPS và tự động gia hạn.');
+  } catch (error) {
+    console.error(error.message);
+    finish('failed', 'Cấp SSL thất bại. Xem nhật ký systemd của ' + config.name + '-ssl.service.');
+    throw error;
+  }
+}
+
 export function createAdminController(config, dependencies = {}) {
   const stateDir = dependencies.stateDir || paths(config).state;
   privateState(stateDir);
@@ -600,7 +622,7 @@ export function createAdminController(config, dependencies = {}) {
   const getPassword = dependencies.password || (() => runningPassword(config));
   const getRelease = dependencies.release || latestRelease;
   const rotate = dependencies.rotate || (password => rotatePassword(config, password));
-  // The installer needs the host's existing OpenCode path, including installations under /tmp.
+  // The installer needs access to OpenCode binaries under /tmp.
   const launch = dependencies.launch || (() => command('systemd-run', ['--quiet', `--unit=${config.name}-update`, '--collect', '--property=Type=exec', '--property=UMask=0077', '--property=NoNewPrivileges=yes', '--property=PrivateTmp=no', '--property=RuntimeMaxSec=600', '--property=TimeoutStopSec=15', '--property=StandardOutput=null', '--property=StandardError=null', config.node, join(config.installDirectory, 'admin-service.mjs'), 'apply', config.configPath]));
   const launchNative = dependencies.nativeLaunch || (() => command('systemd-run', ['--quiet', `--unit=${config.name}-opencode-update`, '--collect', '--property=Type=exec', '--property=UMask=0077', '--property=NoNewPrivileges=yes', '--property=PrivateTmp=no', '--property=MemoryMax=1G', '--property=RuntimeMaxSec=1200', '--property=TimeoutStopSec=120', '--property=StandardOutput=null', '--property=StandardError=null', config.node, join(config.installDirectory, 'admin-service.mjs'), 'opencode-apply', config.configPath]));
   const inspectNative = dependencies.nativeInfo || (() => inspectOpenCode(config));
@@ -742,14 +764,33 @@ export function createAdminController(config, dependencies = {}) {
   }
   return {
     async call({ operation, ...fields }) {
+      if (operation === 'ssl-status') {
+        const current = job();
+        const certificate = `/etc/letsencrypt/live/${config.name}-ip/fullchain.pem`;
+        const expiry = existsSync(certificate) ? new X509Certificate(readFileSync(certificate)).validTo : null;
+        const ready = tlsToolsReady();
+        return { status: 200, available: true, ready, ips: publicIPv4Addresses(), expiry, busy: busy(), job: current?.type === 'ssl' ? { phase: current.phase, message: current.message, ip: current.ip } : null };
+      }
       if (operation === 'status') return status();
       if (operation === 'check') { await check(true); return status(); }
       if (operation === 'opencode-status') return nativeStatus();
       if (operation === 'opencode-check') { await Promise.all([checkNative(), checkVersions()]); return nativeStatus(); }
       if (operation === 'providers-status') return providersStatus();
-      if (!['password', 'preferences', 'update', 'opencode-update', 'opencode-install', 'provider-save', 'provider-remove', 'provider-models', 'provider-import', 'provider-export'].includes(operation)) return { status: 400, message: 'Thao tác không hợp lệ.' };
+      if (!['ssl-issue', 'password', 'preferences', 'update', 'opencode-update', 'opencode-install', 'provider-save', 'provider-remove', 'provider-models', 'provider-import', 'provider-export'].includes(operation)) return { status: 400, message: 'Thao tác không hợp lệ.' };
       const credential = getPassword();
       if (busy()) return { status: 409, message: 'Đang xử lý một tác vụ quản trị. Vui lòng chờ.' };
+      if (operation === 'ssl-issue') {
+        if (fields.agree !== true || !publicIPv4Addresses().includes(fields.ip)) return { status: 422, message: 'Chọn IPv4 của máy chủ và xác nhận điều khoản.' };
+        if (!tlsToolsReady()) return { status: 503, message: 'Cần cài nginx và Certbot 5.4 trở lên.' };
+        setJob({ type: 'ssl', phase: 'starting', ip: fields.ip, agree: true, started: Date.now(), message: 'Đang yêu cầu chứng chỉ.' });
+        try {
+          command('systemd-run', ['--quiet', '--collect', '--unit=' + config.name + '-ssl', '--property=RuntimeMaxSec=600', config.node, join(config.installDirectory, 'admin-service.mjs'), 'ssl-apply', config.configPath]);
+        } catch {
+          setJob({ type: 'ssl', phase: 'failed', message: 'Không khởi động được tác vụ SSL.' });
+          return { status: 503, message: 'Không khởi động được tác vụ SSL.' };
+        }
+        return { status: 202, message: 'Đã bắt đầu cấp chứng chỉ.' };
+      }
       if (operation === 'provider-export') {
         if (Object.keys(fields).some(key => key !== 'includeSecrets') || typeof fields.includeSecrets !== 'boolean') return { status: 422, message: 'Export requires boolean includeSecrets.' };
         try {
@@ -1078,7 +1119,7 @@ async function nativeHealthy(config, version, password, { probe = readResponse, 
         const payload = JSON.parse(sessionResponse.body), sessions = payload.data || payload;
         if (sessionResponse.status === 200 && Array.isArray(sessions) && expectedSessions.every(id => sessions.some(item => item.id === id))) return true;
       }
-    } catch { /* Wait for the restarted backend. */ }
+    } catch {}
     await pause(500);
   }
   return false;
@@ -1172,7 +1213,6 @@ export async function applyOpenCodeUpdate(config, dependencies = {}) {
     abort.signal.throwIfAborted();
     snapshot = await (dependencies.snapshot || snapshotOpenCode)(config, installation, context, { run });
     finish('running', 'Đang sao lưu dữ liệu và khởi động lại OpenCode.', { backup: snapshot, stopStarted: true });
-    // Once stopping begins, every failure restores the saved installation and databases.
     stopped = true;
     await run('systemctl', ['stop', `${config.name}.service`, config.backendService], { signal: abort.signal });
     await (dependencies.snapshotData || snapshotOpenCodeData)(config, snapshot, { run });
@@ -1209,8 +1249,8 @@ export async function applyOpenCodeUpdate(config, dependencies = {}) {
     await run('systemctl', ['start', `${config.name}.service`], { signal: abort.signal });
     finish('succeeded', `OpenCode đang chạy phiên bản ${job.version}.`, { release: undefined });
   } catch (error) {
-    try { dependencies.onError?.(error); } catch { /* Diagnostics must not interrupt rollback. */ }
-    if (staging) { try { rmSync(staging, { recursive: true, force: true }); staging = undefined; } catch { /* Attempt recovery even if temporary files cannot be removed. */ } }
+    try { dependencies.onError?.(error); } catch { /* Continue rollback if the error handler throws. */ }
+    if (staging) { try { rmSync(staging, { recursive: true, force: true }); staging = undefined; } catch { /* Continue rollback if cleanup fails. */ } }
     let restored = !stopped;
     if (stopped && snapshot) {
       try {
@@ -1226,7 +1266,7 @@ export async function applyOpenCodeUpdate(config, dependencies = {}) {
     process.exitCode = 1;
   } finally {
     process.removeListener('SIGTERM', stop); process.removeListener('SIGINT', stop);
-    if (staging) { try { rmSync(staging, { recursive: true, force: true }); } catch { /* The private job records the result independently of cleanup. */ } }
+    if (staging) { try { rmSync(staging, { recursive: true, force: true }); } catch {} }
     unlock();
   }
 }
@@ -1278,9 +1318,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === process.argv[1]) {
         console.log(JSON.stringify(input.request.action === 'discover' ? await discoverProviderModels(input.context, input.request) : providerFileOperation(input.context, input.request)));
       } catch (error) { console.log(JSON.stringify({ status: error.status || 503, message: error.publicMessage || 'Không xử lý được tệp cấu hình nhà cung cấp an toàn.' })); }
     } else {
-      if (process.getuid?.() !== 0 || !['serve', 'apply', 'opencode-apply', 'opencode-recover'].includes(process.argv[2]) || process.argv.length !== 4) throw new Error('Run as a configured root system service');
+      if (process.getuid?.() !== 0 || !['serve', 'ssl-apply', 'apply', 'opencode-apply', 'opencode-recover'].includes(process.argv[2]) || process.argv.length !== 4) throw new Error('Run as a configured root system service');
       const config = loadAdminConfig(process.argv[3]);
-      await (process.argv[2] === 'serve' ? serveAdmin(config) : process.argv[2] === 'apply' ? applyUpdate(config) : process.argv[2] === 'opencode-apply' ? applyOpenCodeUpdate(config) : recoverOpenCodeUpdate(config));
+      await (process.argv[2] === 'ssl-apply' ? applyTLS(config) : process.argv[2] === 'serve' ? serveAdmin(config) : process.argv[2] === 'apply' ? applyUpdate(config) : process.argv[2] === 'opencode-apply' ? applyOpenCodeUpdate(config) : recoverOpenCodeUpdate(config));
     }
   } catch { console.error('OpenCode web administration failed; check private configuration and service state.'); process.exitCode = 1; }
 }

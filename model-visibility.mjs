@@ -1,4 +1,3 @@
-// OpenCode Web UI stores model selector preferences separately from provider configuration.
 export const modelPreferenceKey = 'opencode.global.dat:model';
 
 export function readModelPreferences(storage) {
@@ -27,6 +26,6 @@ export function saveModelVisibilityBatch(storage, groups) {
     user = user.filter(item => item?.providerID !== providerID || !remove && !updates.has(item.modelID));
     if (!remove) for (const [modelID, visibility] of updates) user.push({ providerID, modelID, visibility });
   }
-  // Read at commit time to preserve changes to other providers, recent models and variants.
+  // Re-read preferences to keep changes made in other tabs.
   storage.setItem(modelPreferenceKey, JSON.stringify({ ...preferences, user }));
 }

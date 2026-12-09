@@ -249,7 +249,7 @@ test('administrative commands reject backend-invalid sessions and logout during 
   const directory = mkdtempSync(join(tmpdir(), 'admin-session-verification-'));
   const socket = join(directory, 'admin.sock'); let calls = 0, backendStatus = 200, entered, release;
   const helper = http.createServer(async (req, res) => {
-    for await (const chunk of req) { /* Consume the bounded request. */ }
+    for await (const chunk of req) {}
     calls++; res.writeHead(200, { 'content-type': 'application/json' }); res.end(JSON.stringify({ status: 200, available: true }));
   });
   let wait;

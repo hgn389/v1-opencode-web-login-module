@@ -11,6 +11,7 @@ Usage:
   opencode-web-login unblock IP [--config /absolute/path/login.env]
   opencode-web-login revoke-sessions [--config /absolute/path/login.env]
   opencode-web-login install --opencode-bin /absolute/path/opencode [options]
+  opencode-web-login tls issue --ip PUBLIC_IPV4 [--dry-run | --agree-tos] [options]
 
 Requires Node.js 24+ and stable OpenCode v1 from 1.18.20.
 Run "opencode-web-login install --help" for Linux service installation.
@@ -28,6 +29,10 @@ export async function runCLI(args = process.argv.slice(2)) {
   if (args[0] === 'install') {
     const { install } = await import('./install.mjs');
     return install(args.slice(1));
+  }
+  if (args[0] === 'tls') {
+    const { issueIPCertificate } = await import('./install.mjs');
+    return issueIPCertificate(args.slice(1));
   }
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { config: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
   if (values.help || positionals[0] === 'help') { console.log(usage); return; }

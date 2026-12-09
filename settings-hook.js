@@ -2,7 +2,7 @@ import { i18n } from '/login/i18n-client.js';
 
 (() => {
   'use strict';
-  const items = [['password', 'Đổi mật khẩu'], ['updates', 'Cập nhật Web Login Module'], ['opencode', 'Update & Downgrade'], ['providers', 'Nhà cung cấp tùy chỉnh'], ['blacklist', 'IP Blacklist'], ['transfer', 'Import / Export JSON']];
+  const items = [['general', 'General settings'], ['password', 'Đổi mật khẩu'], ['providers', 'Nhà cung cấp tùy chỉnh']];
   let dialog, frame, focusBefore, providerPending = false;
   function close() {
     if (!dialog || providerPending) return;
@@ -46,7 +46,7 @@ import { i18n } from '/login/i18n-client.js';
         const page = items.find(([page]) => currentFrame.contentWindow.location.pathname === `/web-login/${page}`);
         if (page) select(...page);
         currentFrame.contentWindow.postMessage({ type: 'web-login-language', locale: i18n.locale }, location.origin);
-      } catch { /* Ignore a frame that has navigated outside this origin. */ }
+      } catch {}
     });
     select(id, title);
     dialog.append(header, frame); document.body.append(dialog);
@@ -99,7 +99,7 @@ import { i18n } from '/login/i18n-client.js';
       const shortcut = document.createElement('button');
       shortcut.className = 'web-login-shortcut'; shortcut.type = 'button';
       i18n.text(shortcut, () => 'Web Login Module');
-      shortcut.addEventListener('click', () => open(...items[3]));
+      shortcut.addEventListener('click', () => open(...items[2]));
       document.body.append(shortcut);
     }
   }

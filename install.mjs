@@ -1,11 +1,12 @@
 import { parseArgs } from 'node:util';
-import { accessSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync, lstatSync, chownSync, renameSync } from 'node:fs';
+import { accessSync, closeSync, constants, copyFileSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, chmodSync, lstatSync, chownSync, renameSync, readFileSync, openSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import net from 'node:net';
-import { normalizeConfig, loginAddress } from './config.mjs';
+import { normalizeConfig, loginAddress, publicIPv4Addresses } from './config.mjs';
 import { readResponse, protectedBackend } from './http-client.mjs';
 import { moduleFiles } from './update.mjs';
 
@@ -71,6 +72,7 @@ async function ready(config) {
 }
 function backup(name, targets) {
   const repo = `/var/lib/${name}-install-backup`;
+  secureParents(repo);
   mkdirSync(repo, { recursive: true, mode: 0o700 });
   chmodSync(repo, 0o700);
   if (!existsSync(join(repo, '.git'))) command('git', ['init', '--quiet', repo]);
@@ -105,8 +107,8 @@ function isActive(unit) {
 
 function secureParents(target) {
   for (let current = target; current !== '/'; current = dirname(current)) {
-    if (!existsSync(current)) continue;
-    const info = lstatSync(current);
+    const info = lstatSync(current, { throwIfNoEntry: false });
+    if (!info) continue;
     if (!info.isDirectory() || info.uid !== 0 || (info.mode & 0o022)) throw new Error(`Installation directories must be root-owned and not writable by other users: ${current}`);
   }
 }
@@ -225,7 +227,6 @@ WantedBy=multi-user.target
   await checkPort(config, name);
   secureParents(directory);
   for (const file of files) secureParents(dirname(join(directory, file)));
-  secureParents(`/var/lib/${name}-install-backup`);
   for (const target of Object.keys(plan.files)) secureParents(dirname(target));
   const validation = mkdtempSync(join(tmpdir(), `${name}-unit-`));
   try {
@@ -274,7 +275,7 @@ WantedBy=multi-user.target
       copyFileSync(join(source, file), dest);
       chmodSync(dest, file.startsWith('bin/') ? 0o755 : 0o644);
     }
-    // Dependencies must remain readable by the unprivileged gateway user.
+    // npm runs as root. The gateway user needs to read its output.
     const previousMask = process.umask(0o022);
     try {
       execFileSync('npm', ['ci', '--omit=dev', '--ignore-scripts', '--no-audit', '--no-fund'], { cwd: staging, stdio: 'inherit' });
@@ -323,10 +324,10 @@ WantedBy=multi-user.target
     let rollback = 'No running configuration was changed';
     if (changed) {
       try {
-        command('systemctl', ['stop', `${name}.service`]);
-        command('systemctl', ['stop', `${name}-admin.service`]);
-        if (!loginWasEnabled) command('systemctl', ['disable', `${name}.service`]);
-        if (!adminWasEnabled) command('systemctl', ['disable', `${name}-admin.service`]);
+        if (isActive(`${name}.service`)) command('systemctl', ['stop', `${name}.service`]);
+        if (isActive(`${name}-admin.service`)) command('systemctl', ['stop', `${name}-admin.service`]);
+        if (!loginWasEnabled && existsSync(servicePath)) command('systemctl', ['disable', `${name}.service`]);
+        if (!adminWasEnabled && existsSync(adminServicePath)) command('systemctl', ['disable', `${name}-admin.service`]);
         restore(snapshot);
         restorePassword?.();
         if (replacedDependencies) {
@@ -349,7 +350,250 @@ WantedBy=multi-user.target
     }
     throw new Error(`Installation failed: ${error.message}. ${rollback}. Configuration backups: ${snapshot.repo}`, { cause: error });
   } finally {
-    // Keep old dependencies if restoration failed, for manual recovery.
+    // A failed rollback leaves the old dependencies here for recovery.
     if (!existsSync(oldDependencies)) rmSync(staging, { recursive: true, force: true });
   }
+}
+
+const tlsHelp = `Issue and renew a Let's Encrypt certificate for a managed OpenCode gateway.
+
+Usage:
+  opencode-web-login tls issue --ip PUBLIC_IPV4 --dry-run
+  opencode-web-login tls issue --ip PUBLIC_IPV4 --agree-tos [options]
+
+  --name NAME        Existing managed gateway name (default: opencode-login)
+  --certbot PATH     Override the detected system Certbot 5.4+ executable
+  --email ADDRESS    Optional Let's Encrypt account contact
+  --agree-tos        Accept the Let's Encrypt subscriber agreement
+  --dry-run          Show the plan without making changes or requesting a certificate
+
+Requires a running nginx.service with /etc/nginx/conf.d/*.conf enabled,
+a locally assigned public IPv4 address and inbound TCP ports 80 and 443.
+Certificate issuance is logged publicly by Let's Encrypt.
+`;
+
+function nginxIPSite(ip, port, webroot, certificate) {
+  const http = `server {
+    listen ${ip}:80;
+    server_name ${ip};
+    location ^~ /.well-known/acme-challenge/ {
+        root ${webroot};
+        try_files $uri =404;
+    }
+    location / { ${certificate ? `return 308 https://${ip}$request_uri;` : 'return 404;'} }
+}
+`;
+  if (!certificate) return http;
+  return http + `server {
+    listen ${ip}:443 ssl;
+    server_name ${ip};
+    ssl_certificate ${certificate}/fullchain.pem;
+    ssl_certificate_key ${certificate}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+
+    location / {
+        proxy_pass http://127.0.0.1:${port};
+        proxy_http_version 1.1;
+        proxy_set_header Host ${ip};
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade_${port};
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}
+map $http_upgrade $connection_upgrade_${port} {
+    default upgrade;
+    '' close;
+}
+`;
+}
+
+export function defaultCertbot() {
+  return ['/snap/bin/certbot', '/opt/certbot/bin/certbot', '/usr/bin/certbot'].find(file => existsSync(file));
+}
+
+export async function issueIPCertificate(args) {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: {
+    ip: { type: 'string' }, name: { type: 'string' }, certbot: { type: 'string' }, email: { type: 'string' },
+    'agree-tos': { type: 'boolean' }, 'dry-run': { type: 'boolean' }, help: { type: 'boolean', short: 'h' },
+  } });
+  if (values.help || !args.length) { console.log(tlsHelp); return; }
+  if (positionals.length !== 1 || positionals[0] !== 'issue') throw new Error('Expected tls issue. Run opencode-web-login tls --help');
+  if (!values['dry-run'] && !values['agree-tos']) throw new Error('Pass --agree-tos to accept the Let’s Encrypt subscriber agreement');
+  const ip = values.ip;
+  if (!publicIPv4Addresses().includes(ip)) throw new Error('--ip must be a public IPv4 address assigned to this server');
+
+  const name = values.name || 'opencode-login';
+  if (!/^[a-z][a-z0-9-]{0,27}$/.test(name)) throw new Error('Invalid service name');
+  const adminPath = `/etc/${name}-admin.json`;
+  const adminFile = lstatSync(adminPath, { throwIfNoEntry: false });
+  if (!adminFile?.isFile() || adminFile.uid !== 0 || (adminFile.mode & 0o077)) throw new Error('A managed installation with a private administration configuration is required');
+  const admin = JSON.parse(readFileSync(adminPath, 'utf8'));
+  if (admin.name !== name) throw new Error('Administration configuration belongs to a different service');
+  const previous = normalizeConfig(admin.gateway);
+  const origin = `https://${ip}`;
+  const configured = previous.host === '127.0.0.1' && previous.publicOrigins.length === 1 &&
+    previous.publicOrigins[0] === origin && previous.trustedProxies.join(',') === '127.0.0.1,::1';
+  if (!configured && (previous.publicOrigins.length || ![ip, '0.0.0.0', '127.0.0.1'].includes(previous.host) ||
+      previous.trustedProxies.join(',') !== '127.0.0.1,::1')) {
+    throw new Error('This gateway already uses a different origin or proxy configuration');
+  }
+  if ([80, 443, previous.backendPort].includes(previous.port)) throw new Error('The gateway needs its own loopback port distinct from HTTP, HTTPS and the OpenCode backend');
+
+  const certbot = path(values.certbot || defaultCertbot() || '/snap/bin/certbot', 'Certbot executable');
+  const lineage = `${name}-ip`;
+  const certificate = `/etc/letsencrypt/live/${lineage}`;
+  const webroot = `/var/lib/${name}-acme`;
+  const site = `/etc/nginx/conf.d/${lineage}.conf`;
+  const renewal = `${lineage}-renew`;
+  const deployHook = '/usr/bin/systemctl reload nginx.service';
+  const service = `/etc/systemd/system/${renewal}.service`;
+  const timer = `/etc/systemd/system/${renewal}.timer`;
+  const plan = { loginURL: origin + '/login', gateway: `127.0.0.1:${previous.port}`, certificate, certbot,
+    nginxSite: site, challengeWebroot: webroot, renewalTimer: `${renewal}.timer` };
+  if (values['dry-run']) { console.log(JSON.stringify(plan, null, 2)); return plan; }
+
+  if (process.platform !== 'linux' || process.getuid() !== 0) throw new Error('Certificate installation requires root on Linux');
+  const version = command(certbot, ['--version']).match(/\bcertbot (\d+)\.(\d+)/);
+  if (!version || Number(version[1]) < 5 || (Number(version[1]) === 5 && Number(version[2]) < 4)) throw new Error('Certbot 5.4 or newer is required for IP certificates');
+  const nginx = '/usr/sbin/nginx';
+  accessSync(nginx, constants.X_OK);
+  if (!isActive('nginx.service')) throw new Error('Start nginx.service before requesting a certificate');
+
+  const challengeSite = nginxIPSite(ip, previous.port, webroot);
+  const httpsSite = nginxIPSite(ip, previous.port, webroot, certificate);
+  const oldPortSite = `/etc/nginx/conf.d/${name}-old-port.conf`;
+  const redirectOldPort = [ip, '0.0.0.0'].includes(previous.host);
+  const oldPortConfig = `server {
+    listen ${ip}:${previous.port} ssl;
+    server_name ${ip};
+    ssl_certificate ${certificate}/fullchain.pem;
+    ssl_certificate_key ${certificate}/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    error_page 497 =308 ${origin}$request_uri;
+    return 308 ${origin}$request_uri;
+}
+`;
+  const renewalService = `[Unit]
+Description=Renew the OpenCode IP certificate
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart="${certbot}" renew --cert-name ${lineage} --non-interactive --quiet --no-random-sleep-on-renew --deploy-hook "${deployHook}"
+TimeoutStartSec=300
+`;
+  const renewalTimer = `[Unit]
+Description=Check the OpenCode IP certificate hourly
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+`;
+
+  const runInstaller = config => install(['--name', name, '--install-dir', admin.installDirectory,
+    '--opencode-service', admin.backendService, '--opencode-bin', admin.opencode, '--host', config.host,
+    '--port', String(config.port), '--backend-port', String(config.backendPort),
+    '--public-origins', config.publicOrigins.join(','), '--trusted-proxies', config.trustedProxies.join(',')]);
+  const reloadNginx = () => {
+    command(nginx, ['-t']);
+    command('systemctl', ['reload', 'nginx.service']);
+  };
+
+  const lock = openSync('/run/opencode-web-login-tls.lock', constants.O_CREAT | constants.O_NOFOLLOW | constants.O_RDWR, 0o600);
+  try {
+    execFileSync('/usr/bin/flock', ['--nonblock', '3'], { stdio: ['ignore', 'ignore', 'pipe', lock] });
+    const expected = [[site, [challengeSite, httpsSite]], [service, [renewalService, renewalService.replace(' --no-random-sleep-on-renew', '')]], [timer, [renewalTimer]]];
+    if (redirectOldPort) expected.push([oldPortSite, [oldPortConfig]]);
+    for (const [target, permitted] of expected) {
+      secureParents(dirname(target));
+      const info = lstatSync(target, { throwIfNoEntry: false });
+      if (info && (!info.isFile() || info.uid !== 0 || (info.mode & 0o022) || !permitted.includes(readFileSync(target, 'utf8')))) {
+        throw new Error(`Conflicting configuration at ${target}`);
+      }
+    }
+    const challengeDir = join(webroot, '.well-known', 'acme-challenge');
+    secureParents(challengeDir);
+    mkdirSync(challengeDir, { recursive: true, mode: 0o755 });
+    for (const directory of [webroot, dirname(challengeDir), challengeDir]) chmodSync(directory, 0o755);
+    const snapshot = backup(`${name}-tls`, expected.map(([target]) => target));
+    const timerWasActive = isActive(`${renewal}.timer`);
+    let timerWasEnabled = false;
+    try { timerWasEnabled = command('systemctl', ['is-enabled', `${renewal}.timer`]) === 'enabled'; } catch {}
+    let switched = false;
+    let timerTouched = false;
+    try {
+      if (!existsSync(site)) writeFileSync(site, challengeSite, { flag: 'wx', mode: 0o644 });
+      reloadNginx();
+      const token = randomBytes(16).toString('hex');
+      const probePath = join(challengeDir, token);
+      writeFileSync(probePath, token, { flag: 'wx', mode: 0o644 });
+      try {
+        chmodSync(probePath, 0o644);
+        // Old workers may still answer while nginx reloads.
+        const deadline = Date.now() + 10000;
+        for (;;) {
+          const response = await readResponse({ hostname: ip, agent: false, path: '/.well-known/acme-challenge/' + token }, { timeout: 1500 }).catch(() => null);
+          if (response?.status === 200 && response.body === token) break;
+          if (Date.now() >= deadline) throw new Error('Nginx did not serve the ACME challenge from the configured webroot');
+          await new Promise(resolve => setTimeout(resolve, 250));
+        }
+      } finally { rmSync(probePath); }
+
+      execFileSync(certbot, ['certonly', '--non-interactive', '--agree-tos',
+        ...(values.email ? [`--email=${values.email}`] : ['--register-unsafely-without-email']),
+        '--server', 'https://acme-v02.api.letsencrypt.org/directory', '--webroot', '--webroot-path', webroot,
+        '--required-profile', 'shortlived', '--cert-name', lineage, '--ip-address', ip, '--keep-until-expiring',
+        '--deploy-hook', deployHook],
+      { stdio: 'inherit', timeout: 240000 });
+
+      writeFileSync(site, httpsSite, { mode: 0o644 });
+      reloadNginx();
+      if (!configured) {
+        await runInstaller({ ...previous, host: '127.0.0.1', publicOrigins: [origin] });
+        switched = true;
+      }
+      if (redirectOldPort) {
+        writeFileSync(oldPortSite, oldPortConfig, { mode: 0o644 });
+        reloadNginx();
+      }
+      const login = await readResponse({ protocol: 'https:', hostname: ip, path: '/login' }, { timeout: 5000 });
+      if (login.status !== 200 || !login.body.includes('name="csrf"') ||
+          !login.headers['set-cookie']?.some(cookie => cookie.startsWith('__Host-opencode_csrf=') && /; Secure\b/i.test(cookie))) {
+        throw new Error('The HTTPS gateway did not return a secure login page');
+      }
+      writeFileSync(service, renewalService, { mode: 0o644 });
+      writeFileSync(timer, renewalTimer, { mode: 0o644 });
+      timerTouched = true;
+      command('systemctl', ['daemon-reload']);
+      command('systemctl', ['enable', '--now', `${renewal}.timer`]);
+      console.log(JSON.stringify({ installed: true, ...plan }, null, 2));
+      return plan;
+    } catch (error) {
+      const restoration = [];
+      if (timerTouched) {
+        try {
+          if (!timerWasActive) command('systemctl', ['stop', `${renewal}.timer`]);
+          if (!timerWasEnabled) command('systemctl', ['disable', `${renewal}.timer`]);
+        } catch { restoration.push('renewal timer'); }
+      }
+      try {
+        restore(snapshot);
+        command('systemctl', ['daemon-reload']);
+        reloadNginx();
+      } catch { restoration.push('Nginx or systemd configuration'); }
+      if (switched) {
+        try { await runInstaller(previous); } catch { restoration.push('OpenCode gateway'); }
+      }
+      const rollback = restoration.length ? `Could not restore ${restoration.join(', ')}. Backup: ${snapshot.repo}` : 'Previous service configuration restored';
+      throw new Error(`HTTPS setup failed: ${error.message}. ${rollback}. Any issued certificate remains available for a retry.`, { cause: error });
+    }
+  } finally { closeSync(lock); }
 }

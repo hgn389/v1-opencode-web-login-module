@@ -12,7 +12,7 @@ button{font:inherit;font-weight:600;border:1px solid var(--border);background:va
 .info{display:grid;grid-template-columns:auto 1fr;gap:8px 20px;margin:24px 0}.info dt{color:var(--muted)}.info dd{margin:0;overflow-wrap:anywhere}footer{border-top:1px solid var(--border);margin-top:28px;padding-top:16px;font-size:13px;color:var(--muted)}
 #provider-models{max-height:clamp(140px,34dvh,320px);overflow:auto;overscroll-behavior:contain;scrollbar-gutter:stable;padding:3px;display:grid;gap:5px}.provider-model-row{display:grid;grid-template-columns:22px minmax(0,1fr) minmax(0,1fr) 104px 30px;gap:8px;align-items:end;margin:0;background:var(--field);border:1px solid var(--border);border-radius:8px;padding:6px 8px}.provider-model-row .model-choice{align-self:center;justify-content:center;min-height:32px}.provider-model-row .model-choice>span{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}.provider-model-row label{font-size:12px;line-height:1.2}.model-field-caption{font-size:11px;font-weight:500;color:var(--muted)}.provider-model-row input[type=text]{margin-top:3px;padding:5px 8px;height:32px}.provider-model-row .model-remove{padding:0;width:30px;height:32px;font-size:20px;font-weight:400;line-height:1;box-shadow:none}.provider-submit{margin:0}.provider-submit .status{margin:0}
 .toast{position:fixed;z-index:20;inset-inline-start:50%;bottom:max(24px,env(safe-area-inset-bottom));transform:translateX(-50%);width:max-content;max-width:calc(100% - 32px);max-height:40dvh;overflow:hidden;overflow-wrap:anywhere;white-space:pre-wrap;border:1px solid #ffffff26;border-radius:13px;padding:12px 18px;background:#17181dea;color:#fff;box-shadow:0 12px 40px #0004,0 2px 8px #0003;backdrop-filter:blur(16px);font-size:14px;line-height:1.5;text-align:center;pointer-events:none;animation:toast-in .16s ease-out}.toast:dir(rtl){transform:translateX(50%)}@keyframes toast-in{from{opacity:0;bottom:14px}to{opacity:1}}
-html[data-embedded] main>nav,html[data-embedded] main>footer{display:none}html[data-embedded] main{padding-top:20px}#provider-editor:not([open]){display:none}
+html[data-embedded] main>nav,html[data-embedded] main>footer{display:none}html[data-embedded] main{width:100%;padding-top:20px}#provider-editor:not([open]){display:none}
 @media(prefers-color-scheme:dark){:root{--bg:#191b21;--card:#23262e;--fg:#ebedf3;--muted:#acb3c2;--border:#3b414e;--field:#2b2f38;--accent:#427fe8;--shadow:0 6px 20px #0002,0 1px 3px #0002}}
 @media(max-width:540px){main{padding:20px 14px}h1{font-size:21px}.settings-card,form:not(#provider-form),.info{padding:16px;border-radius:13px}.info{grid-template-columns:1fr;gap:2px}.info dd{margin-bottom:10px}.actions button{flex:1}nav{font-size:13px}.provider-model-row{grid-template-columns:22px minmax(0,1fr) 30px;gap:5px 7px;padding:6px}.provider-model-row .model-choice{grid-column:1;grid-row:1 / span 2}.provider-model-row label:not(.model-choice){grid-column:2}.provider-model-row .model-visibility{grid-column:2;grid-row:3;justify-self:start}.provider-model-row .model-remove{grid-row:1 / span 3}.provider-model-row .model-remove{grid-column:3;grid-row:1 / span 2;align-self:center}.toast{bottom:16px;font-size:13px;padding:11px 15px}}
 @media(prefers-reduced-motion:reduce){.toast{animation:none}}
@@ -38,12 +38,34 @@ main{padding:10px 15px}html[data-embedded] main{padding-top:10px}h1{margin:5px 0
 details.provider-visibility-group{display:block}details.provider-visibility-group>summary{display:list-item;cursor:pointer;padding:8px 10px;border:1px solid var(--border);border-radius:5px;background:var(--field)}details.provider-visibility-group>summary::marker{color:var(--muted)}details.provider-visibility-group>summary h3{display:inline;font-size:14px}details.provider-visibility-group>summary .provider-visibility-provider-id{display:block;margin:3px 0 0 15px}details.provider-visibility-group>summary:focus-visible{outline:3px solid var(--accent);outline-offset:2px}.provider-visibility-count{float:inline-end;color:var(--muted);font-size:12px;font-weight:400;margin-inline-start:10px}.provider-visibility-group-models{display:grid;gap:6px;padding-top:6px}
 .provider-sequence{display:inline-block;min-width:2.5ch;flex-shrink:0;color:var(--muted);font-size:12px;font-weight:400;font-variant-numeric:tabular-nums;margin-inline-end:8px}.provider-list-details .provider-sequence{margin:0}.provider-list-details .provider-list-name{grid-column:2}.provider-list-details:has(.provider-sequence){grid-template-columns:auto minmax(0,1fr);align-items:center}.provider-list-details>code,.provider-list-details>p{grid-column:2}.provider-visibility-row>.provider-sequence{margin:0;text-align:end}.provider-backup h2{margin:0;font-size:17px}.provider-backup button{font-size:13px;padding:6px 10px}.provider-backup input[type=file]{min-width:0;max-width:100%;font:inherit;font-size:13px}.provider-backup .check{font-size:13px}.provider-backup .status{margin:0}
 .provider-model-bulk{margin-inline-start:auto}.provider-model-toolbar{align-items:end}.provider-visibility-toggle{float:inline-end;clear:inline-end;margin-top:5px;margin-inline-start:10px}.provider-visibility-toggle input:indeterminate+.model-switch-track,.provider-model-bulk input:indeterminate+.model-switch-track{background:var(--accent)}.provider-visibility-toggle input:indeterminate+.model-switch-track::after,.provider-model-bulk input:indeterminate+.model-switch-track::after{inset-inline-start:10px}#provider-visibility-models{max-height:none;overflow:visible;scrollbar-gutter:auto;padding:3px}.provider-visibility-group-models{max-height:none;overflow:visible}details.provider-visibility-group>summary{display:flow-root;list-style:none}details.provider-visibility-group>summary::before{content:'>';display:inline-block;margin-inline-end:8px;color:var(--muted)}details.provider-visibility-group[open]>summary::before{transform:rotate(90deg)}
+#general-page details{margin:8px 0;background:var(--card);border:1px solid var(--border);border-radius:10px}
+#general-page summary{padding:12px 16px;cursor:pointer;font-weight:600}
+#general-page iframe{display:block;width:100%;border:0}
+html[data-panel] main>section>h1{display:none}
 </style>
 <script src="/web-login/admin-ui.js" type="module"></script>
 </head>
 <body><main>
-<nav aria-label="Cài đặt Web Login Module" data-i18n-aria-label="m230"><a href="/web-login/password"><span data-i18n="m000">Đổi mật khẩu</span></a><a href="/web-login/updates"><span data-i18n="m003">Cập nhật Web Login Module</span></a><a href="/web-login/opencode"><span data-i18n="m001">Update &amp; Downgrade</span></a><a href="/web-login/providers"><span data-i18n="m002">Nhà cung cấp tùy chỉnh</span></a><a href="/web-login/blacklist">IP Blacklist</a><a href="/web-login/transfer">Import / Export JSON</a></nav>
+<nav aria-label="Cài đặt Web Login Module" data-i18n-aria-label="m230"><a href="/web-login/general">General settings</a><a href="/web-login/password"><span data-i18n="m000">Đổi mật khẩu</span></a><a href="/web-login/providers"><span data-i18n="m002">Nhà cung cấp tùy chỉnh</span></a></nav>
 <div id="notice" class="toast" role="status" aria-live="polite" aria-atomic="true" hidden></div>
+<section id="general-page" hidden>
+<h1>General settings</h1>
+<details name="general-settings" data-page="blacklist"><summary>IP Blacklist</summary></details>
+<details name="general-settings" data-page="transfer"><summary>Import / Export JSON</summary></details>
+<details name="general-settings" data-page="updates"><summary data-i18n="m003">Update Web Login Module</summary></details>
+<details name="general-settings" data-page="opencode"><summary data-i18n="m001">Update &amp; Downgrade</summary></details>
+<details name="general-settings" data-page="ssl"><summary>SSL</summary></details>
+</section>
+<section id="ssl-page" hidden>
+<h1>SSL</h1>
+<form id="ssl-form">
+<label>Địa chỉ IPv4 công khai<select name="ip" required></select></label>
+<p class="note">Cấp chứng chỉ Let's Encrypt qua cổng 80 và bật HTTPS trên cổng 443. OpenCode sẽ khởi động lại và bạn cần đăng nhập lại.</p>
+<label class="check"><input type="checkbox" name="agree" required><span>Tôi đồng ý với <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener">điều khoản Let's Encrypt</a> và việc ghi chứng chỉ vào nhật ký công khai.</span></label>
+<div class="actions"><button type="submit" class="primary" disabled>Cấp SSL cho IP</button></div>
+<p id="ssl-status" role="status" aria-live="polite"></p><a id="ssl-url" target="_top" hidden></a>
+</form>
+</section>
 <section id="blacklist-page" hidden>
 <h1>IP Blacklist</h1>
 <p>IP addresses are blocked after 10 failed sign-in attempts. Unblocking also resets the failed-attempt counter. Blocks remain until removed.</p>

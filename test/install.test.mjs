@@ -3,9 +3,22 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import { once } from 'node:events';
+
+test('IP certificate issuance requires agreement and rejects loopback addresses', () => {
+  const cli = new URL('../bin/opencode-web-login.mjs', import.meta.url).pathname;
+  for (const [flags, error] of [
+    [[], /--agree-tos/],
+    [['--dry-run'], /public IPv4 address assigned to this server/],
+    [['--agree-tos'], /public IPv4 address assigned to this server/],
+  ]) {
+    const result = spawnSync(process.execPath, [cli, 'tls', 'issue', '--ip', '127.0.0.1', ...flags], { encoding: 'utf8' });
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, error);
+  }
+});
 
 test('failed installation restores files, dependencies and service state', { skip: process.platform !== 'linux' || process.getuid?.() !== 0, timeout: 20000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), 'login-installer-test-'));

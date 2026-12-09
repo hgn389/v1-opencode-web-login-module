@@ -10,13 +10,13 @@ export const localeCatalog = code => catalogs.has(code) ? JSON.stringify(catalog
 
 export function requestLocale(req) {
   const choices = [req.headers['x-web-login-locale']];
-  try { choices.push(new URL(req.url, 'http://localhost').searchParams.get('lang')); } catch { /* Invalid URLs are rejected by the gateway. */ }
+  try { choices.push(new URL(req.url, 'http://localhost').searchParams.get('lang')); } catch {}
   const cookies = Object.create(null);
   for (const part of (req.headers.cookie || '').split(';')) {
     const at = part.indexOf('=');
     if (at > 0) {
       const key = part.slice(0, at).trim();
-      if (!Object.hasOwn(cookies, key)) { try { cookies[key] = decodeURIComponent(part.slice(at + 1).trim()); } catch { /* Ignore malformed preferences. */ } }
+      if (!Object.hasOwn(cookies, key)) { try { cookies[key] = decodeURIComponent(part.slice(at + 1).trim()); } catch {} }
     }
   }
   choices.push(cookies.oc_locale, cookies.web_login_locale);

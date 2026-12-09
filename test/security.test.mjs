@@ -55,7 +55,7 @@ async function freePort() {
 }
 
 async function start(port, backendPort, dbPath) {
-  // A deterministic answer is confined to this test process; production has no test bypass.
+  // Use a fixed CAPTCHA answer in this test process.
   const script = `import {SecurityStore} from ${JSON.stringify(new URL('../security.mjs', import.meta.url).href)};
     const original = SecurityStore.prototype.challenge;
     SecurityStore.prototype.challenge = function(csrf, ip) {

@@ -8,7 +8,7 @@ import { readResponse, backendInfo } from './http-client.mjs';
 import { adminCall } from './admin-client.mjs';
 import { bootstrap, languages, localeCatalog, localizeHTML, requestLocale, translate } from './i18n-server.mjs';
 
-import { normalizeConfig } from './config.mjs';
+import { normalizeConfig, publicIPv4Addresses } from './config.mjs';
 
 export { configFromEnv, normalizeConfig } from './config.mjs';
 
@@ -377,14 +377,15 @@ export function createLoginServer(options = {}) {
       res.writeHead(200, { ...responseHeaders(ctx), 'content-type': url.pathname.endsWith('.css') ? 'text/css; charset=utf-8' : 'text/javascript; charset=utf-8' });
       res.end(req.method === 'HEAD' ? undefined : asset); return;
     }
-    if (['/web-login/password', '/web-login/updates', '/web-login/opencode', '/web-login/providers', '/web-login/blacklist', '/web-login/transfer'].includes(url.pathname) && ['GET', 'HEAD'].includes(req.method)) {
+    if (['/web-login/ssl', '/web-login/general', '/web-login/password', '/web-login/updates', '/web-login/opencode', '/web-login/providers', '/web-login/blacklist', '/web-login/transfer'].includes(url.pathname) && ['GET', 'HEAD'].includes(req.method)) {
+      const tlsDestinations = url.pathname === '/web-login/ssl' ? publicIPv4Addresses().map(ip => ' https://' + ip).join('') : '';
       res.writeHead(200, { ...responseHeaders(ctx), 'x-frame-options': 'SAMEORIGIN', 'content-type': 'text/html; charset=utf-8',
-        'content-security-policy': "default-src 'none'; script-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'" });
+        'content-security-policy': "default-src 'none'; script-src 'self'; connect-src 'self'" + tlsDestinations + "; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'" + (url.pathname === '/web-login/general' ? "; frame-src 'self'" : '') });
       const html = url.searchParams.get('embedded') === '1' ? adminPage.replace('data-web-login-page', 'data-web-login-page data-embedded') : adminPage;
       res.end(req.method === 'HEAD' ? undefined : localizeHTML(html, requestLocale(req))); return;
     }
     const operation = url.pathname.slice('/web-login/api/'.length);
-    if (!url.pathname.startsWith('/web-login/api/') || !['status', 'check', 'password', 'preferences', 'update', 'opencode-status', 'opencode-check', 'opencode-update', 'opencode-install', 'providers-status', 'provider-save', 'provider-remove', 'provider-models', 'provider-import', 'provider-export', 'blacklist-status', 'blacklist-unblock', 'blacklist-unblock-batch'].includes(operation)) return send(404, { message: 'Không tìm thấy trang.' });
+    if (!url.pathname.startsWith('/web-login/api/') || !['ssl-status', 'ssl-issue', 'status', 'check', 'password', 'preferences', 'update', 'opencode-status', 'opencode-check', 'opencode-update', 'opencode-install', 'providers-status', 'provider-save', 'provider-remove', 'provider-models', 'provider-import', 'provider-export', 'blacklist-status', 'blacklist-unblock', 'blacklist-unblock-batch'].includes(operation)) return send(404, { message: 'Không tìm thấy trang.' });
     if (!state.allowRequest(ctx.ip, 'admin', 60)) return send(429, { message: 'Quá nhiều yêu cầu. Vui lòng thử lại sau một phút.' });
     if (req.headers['x-opencode-login'] !== '1' || req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin && req.headers.origin !== ctx.origin)) return send(403, { message: 'Yêu cầu không hợp lệ.' });
     if (operation === 'blacklist-status') {
@@ -398,7 +399,7 @@ export function createLoginServer(options = {}) {
       const result = state.blacklist(page, search);
       return send(200, { ...result, entries: result.entries.map(entry => ({ ...entry, country: null })), available: true, csrf: adminCSRF(ctx, session) });
     }
-    if (['status', 'opencode-status', 'providers-status'].includes(operation)) {
+    if (['ssl-status', 'status', 'opencode-status', 'providers-status'].includes(operation)) {
       if (req.method !== 'GET') return send(405, { message: 'Phương thức không hợp lệ.' });
       if (!config.adminSocket) return send(200, { available: false, message: 'Chưa bật dịch vụ quản trị. Cài lại bằng bộ cài Linux để sử dụng.', csrf: adminCSRF(ctx, session) });
       const result = await adminCall(config.adminSocket, operation, {}, { signal: shutdown.signal });
@@ -461,6 +462,7 @@ export function createLoginServer(options = {}) {
         if (Object.keys(fields).some(key => key !== 'includeSecrets') || typeof fields.includeSecrets !== 'boolean') return send(422, { message: 'Export requires boolean includeSecrets.' });
         picked.includeSecrets = fields.includeSecrets === true;
       }
+      if (operation === 'ssl-issue') { picked.ip = fields.ip; picked.agree = fields.agree; }
       if (operation === 'opencode-install') picked.version = fields.version;
       if (['provider-save', 'provider-remove', 'provider-models'].includes(operation)) { picked.revision = fields.revision; if (operation === 'provider-remove') picked.id = fields.id; else picked.provider = fields.provider; }
       if (operation === 'provider-import') {
@@ -491,15 +493,21 @@ export function createLoginServer(options = {}) {
     try {
       const url = new URL(req.url, ctx.origin);
       if (url.origin !== ctx.origin) return reject(res, ctx, 400, 'Yêu cầu không hợp lệ.');
-      // OpenCode's offline shell omits gateway-injected authentication UI hooks.
-      // Retire the root worker without deleting browser storage or reloading tabs.
+      // Retire the root worker so the offline shell cannot skip the login UI.
+      if (url.pathname === '/login/https-ready' && req.method === 'GET') {
+        res.writeHead(ctx.secure && config.publicOrigins.includes(ctx.origin) ? 204 : 404, {
+          'access-control-allow-origin': '*', 'cache-control': 'no-store',
+        });
+        res.end();
+        return;
+      }
       if (url.pathname === '/sw.js') {
         if (!['GET', 'HEAD'].includes(req.method)) return reject(res, ctx, 405, 'Phương thức không hợp lệ.');
         res.writeHead(200, { ...responseHeaders(ctx), 'content-type': 'text/javascript; charset=utf-8' });
         res.end(req.method === 'HEAD' ? undefined : "self.addEventListener('install',event=>event.waitUntil(self.skipWaiting()));self.addEventListener('activate',event=>event.waitUntil((async()=>{await self.clients.claim();await self.registration.unregister();})()));");
         return;
       }
-      // /api is excluded from the upstream worker's cached-navigation fallback.
+      // The OpenCode worker does not cache navigation to /api.
       if (url.pathname === '/api/web-login-browser-recovery' || url.pathname === '/api/web-login-browser-recovery.js') {
         if (!['GET', 'HEAD'].includes(req.method)) return reject(res, ctx, 405, 'Phương thức không hợp lệ.');
         const script = url.pathname.endsWith('.js');

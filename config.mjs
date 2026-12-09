@@ -1,7 +1,7 @@
-import { homedir } from 'node:os';
+import { homedir, networkInterfaces } from 'node:os';
 import { isAbsolute, join, resolve, dirname } from 'node:path';
 import { lstatSync } from 'node:fs';
-import { isIP } from 'node:net';
+import { isIP, isIPv4 } from 'node:net';
 
 export function validateStateFiles(path, { requireDatabase = false } = {}) {
   const parent = lstatSync(dirname(path));
@@ -81,4 +81,16 @@ export function loginAddress(config) {
   if (config.publicOrigins.length) return config.publicOrigins[0] + '/login';
   if (['0.0.0.0', '::'].includes(config.host)) return `http://IP_SERVER:${config.port}/login`;
   return config.localOrigin + '/login';
+}
+
+export function publicIPv4Addresses() {
+  return Object.values(networkInterfaces()).flat().filter(address => !address.internal && isIPv4(address.address))
+    .map(address => address.address).filter(ip => {
+      const [first, second, third] = ip.split('.').map(Number);
+      return !([0, 10, 127].includes(first) || first >= 224 || (first === 100 && second >= 64 && second <= 127) ||
+          (first === 169 && second === 254) || (first === 172 && second >= 16 && second <= 31) ||
+          (first === 192 && (second === 168 || (second === 0 && [0, 2].includes(third)))) ||
+          (first === 198 && ([18, 19].includes(second) || (second === 51 && third === 100))) ||
+          (first === 203 && second === 0 && third === 113));
+    });
 }
