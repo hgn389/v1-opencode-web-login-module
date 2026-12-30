@@ -7,6 +7,8 @@ import { spawn, spawnSync } from 'node:child_process';
 import net from 'node:net';
 import { once } from 'node:events';
 
+import { nginxIPSite } from '../install.mjs';
+
 test('IP certificate issuance requires agreement and rejects loopback addresses', () => {
   const cli = new URL('../bin/opencode-web-login.mjs', import.meta.url).pathname;
   for (const [flags, error] of [
@@ -84,5 +86,18 @@ test('failed installation restores files, dependencies and service state', { ski
   } finally {
     for (const path of [directory, dropinDirectory, backup, dir]) rmSync(path, { recursive: true, force: true });
     for (const path of [environment, service, backendUnit, `/etc/${name}-backend-password.env`]) rmSync(path, { force: true });
+  }
+});
+
+test('managed IP TLS keeps the configured gateway port and the HTTP-01 challenge', () => {
+  for (const port of [4096, 8443]) {
+    const config = nginxIPSite('198.51.100.10', port, '/var/lib/demo-acme', '/etc/letsencrypt/live/demo-ip');
+    assert.match(config, /listen 198\.51\.100\.10:80;/);
+    assert.match(config, /location \^~ \/\.well-known\/acme-challenge\//);
+    assert.match(config, new RegExp(`listen 198\\.51\\.100\\.10:${port} ssl;`));
+    assert.match(config, new RegExp(`proxy_pass http://127\\.0\\.0\\.1:${port};`));
+    assert.match(config, new RegExp(`proxy_set_header Host 198\\.51\\.100\\.10:${port};`));
+    assert.equal(config.split(`308 https://198.51.100.10:${port}$request_uri`).length, 3);
+    assert.doesNotMatch(config, /:443 ssl;/);
   }
 });

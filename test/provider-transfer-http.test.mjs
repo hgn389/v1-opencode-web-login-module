@@ -89,7 +89,8 @@ test('general settings groups the authenticated administration panels', async t 
   const ssl = await fetch(f.origin + '/web-login/ssl', { headers: { cookie: f.cookie } });
   assert.equal(ssl.status, 200);
   const connect = ssl.headers.get('content-security-policy').split(';').map(value => value.trim()).find(value => value.startsWith('connect-src '));
-  assert.match(connect, /^connect-src 'self'( https:\/\/\d{1,3}(?:\.\d{1,3}){3})*$/);
+  const port = new URL(f.origin).port;
+  assert.match(connect, new RegExp(`^connect-src 'self'( https://[0-9.]+:${port})*$`));
   const html = await response.text();
   assert.match(html, /href="\/web-login\/general">General settings/);
   assert.deepEqual([...html.matchAll(/<details name="general-settings" data-page="([^"]+)"/g)].map(match => match[1]), ['blacklist', 'transfer', 'updates', 'opencode', 'ssl']);

@@ -3,7 +3,9 @@
 A standalone login and security gateway in front of OpenCode. It connects to the OpenCode HTTP API without modifying OpenCode's source files. The systemd installer also enables a separate privileged administration service.
 
 Repository: [hgn389/v1-opencode-web-login-module](https://github.com/hgn389/v1-opencode-web-login-module).
-Current package version: **1.1.0**.
+Current package version: **1.1.1**.
+
+Version 1.1.1 fixes the **Save provider** dialog getting stuck during an OpenCode restart. The dialog tracks the submitted change across a temporary disconnect. If the change fails, the module checks that OpenCode has returned to the previous provider configuration before reporting recovery. The chat model picker also transfers compressed provider catalogs and checks the active configuration before reusing a recent result.
 
 Version 1.1.0 adds managed HTTPS for public IPv4 addresses through the CLI and web administration, including automatic renewal and browser redirection after issuance. General settings groups administration tools into an exclusive accordion. The settings dialog scales to 80% on wide screens and uses narrow margins on tablets and phones.
 
@@ -132,7 +134,7 @@ This example overwrites client-supplied forwarding headers at the first trusted 
 
 ### Managed HTTPS For A Public IPv4 Address
 
-Install **Certbot 5.4 or newer** and start `nginx.service` with `/etc/nginx/conf.d/*.conf` enabled. The CLI and web administration look for Certbot in `/snap/bin`, `/opt/certbot/bin` and `/usr/bin`, in that order. Use `--certbot /absolute/path/to/certbot` for another installation. Assign the public IPv4 address to the server, allow inbound TCP on ports 80 and 443, and use an IP and ports available for a dedicated nginx site. Port 80 must stay reachable for HTTP-01 renewal.
+Install **Certbot 5.4 or newer** and start `nginx.service` with `/etc/nginx/conf.d/*.conf` enabled. The CLI and web administration look for Certbot in `/snap/bin`, `/opt/certbot/bin` and `/usr/bin`, in that order. Use `--certbot /absolute/path/to/certbot` for another installation. Assign the public IPv4 address to the server, allow inbound TCP on port 80 and the configured gateway port (4096 by default), and use an IP and ports available for a dedicated nginx site. Port 80 must stay reachable for HTTP-01 renewal.
 
 In the web interface, open **General settings → SSL**, select a public IPv4 address and confirm the subscriber agreement to start issuance. The panel shows certificate expiry and the HTTPS login URL. For CLI use, run the following after installing the managed gateway. Replace `YOUR_PUBLIC_IPV4` with the address shown on the server. Use `--name` if the gateway was installed under a custom service name.
 
@@ -143,7 +145,7 @@ sudo node bin/opencode-web-login.mjs tls issue --ip YOUR_PUBLIC_IPV4 --agree-tos
 
 Use `--agree-tos` only after accepting the [Let's Encrypt subscriber agreement](https://letsencrypt.org/repository/). Issued certificates appear in public [Certificate Transparency logs](https://letsencrypt.org/docs/ct-logs/). Add `--email ADDRESS` to provide an account contact.
 
-The command configures nginx to serve the ACME challenge, requests a short-lived IP certificate, and moves the gateway to loopback. Use `https://YOUR_PUBLIC_IPV4/login` after the gateway restarts. HTTP on port 80 redirects to HTTPS outside the challenge path. Changing the origin requires users to sign in again.
+The command configures nginx to serve the ACME challenge, requests a short-lived IP certificate, and moves the gateway to loopback. Use `https://YOUR_PUBLIC_IPV4:4096/login` after setup, substituting the configured gateway port if it differs. HTTP on port 80 and on the gateway port redirects to that HTTPS address. The ACME challenge still uses port 80. Rerunning the command migrates a managed IP installation that served HTTPS on port 443 to the configured gateway port. Changing the origin requires users to sign in again.
 
 The systemd timer checks every hour and Certbot reloads nginx after renewal. For the default installation name and Certbot path, verify the schedule and test renewal with:
 
@@ -223,8 +225,8 @@ git diff --check
 The packaging command runs `npm pack --ignore-scripts`, validates the entire archive through the real updater (including exact runtime manifest, package identity and dependency locks), then writes:
 
 ```text
-v1-opencode-web-login-module-1.1.0.tgz
-v1-opencode-web-login-module-1.1.0.tgz.sha256
+v1-opencode-web-login-module-1.1.1.tgz
+v1-opencode-web-login-module-1.1.1.tgz.sha256
 ```
 
 Only files in the updater allowlist may appear. Tests, packaging scripts, repository metadata and operational state are excluded. The README, font and existing license notices remain included. Dependencies are fetched from npm at installation, not bundled from local `node_modules`.
@@ -234,8 +236,8 @@ Publication is a separate, explicitly authorized step: create a matching version
 After an authorized release exists, users can download both attachments from the repository's release page and verify before installation:
 
 ```sh
-sha256sum --check v1-opencode-web-login-module-1.1.0.tgz.sha256
-sudo npm install -g --ignore-scripts ./v1-opencode-web-login-module-1.1.0.tgz
+sha256sum --check v1-opencode-web-login-module-1.1.1.tgz.sha256
+sudo npm install -g --ignore-scripts ./v1-opencode-web-login-module-1.1.1.tgz
 opencode-web-login --help
 ```
 

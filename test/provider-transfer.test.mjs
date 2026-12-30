@@ -134,7 +134,7 @@ test('import jobs preflight every ID, verify every provider, preserve secrets on
       const result = await waitJob(controller);
       assert.equal(result.job.type, 'providers');
        assert.equal(result.job.phase, success ? 'succeeded' : 'failed');
-      assert.deepEqual(lookups, ['first', 'second']);
+      assert.deepEqual(lookups, v1 ? [['first', 'second']] : ['first', 'second']);
       assert.equal(operations.filter(action => action === 'import').length, ['collision', 'credential-change'].includes(scenario) ? 0 : 1);
        if (scenario === 'success') assert.deepEqual(reloads, ['first', 'second']);
        if (v1) assert.deepEqual(reloads, success ? ['apply'] : ['apply', 'rollback']);

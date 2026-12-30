@@ -52,7 +52,8 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
   document.querySelectorAll('form button, #check-update, #native-check').forEach(button => { button.disabled = true; });
   let csrf, busy = false, available = false, timer, reconnecting = false, watchingJob = false, nativeInfo, nativeLocked;
   let blacklistPageNumber = 1, blacklistTotal = 0, blacklistPageSize = 50, blacklistLoading = false, blacklistRefreshPending = false, blacklistSearchTimer;
-  let providerData, providerRevision, providerLocked, providerPendingId;
+  let providerData, providerRevision, providerLocked, providerPendingId, providerJobId, providerError;
+  let refreshSequence = 0;
   let providerPendingVisibility, providerVisibilityRetry, modelPreferences, providerSubmitting = false;
   let providerImportPending = false, providerImportBackup;
   const providerImportFile = document.querySelector('#provider-import-file');
@@ -98,14 +99,13 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     const output = document.querySelector('#ssl-status');
     const button = form.querySelector('button');
     const link = document.querySelector('#ssl-url');
-    function showLink(address) {
-      link.href = 'https://' + address + '/login';
+    function showLink(origin) {
+      link.href = origin + '/login';
       link.textContent = link.href;
       link.hidden = false;
     }
     let switching = false;
-    async function followHTTPS(address) {
-      const target = 'https://' + address;
+    async function followHTTPS(target) {
       if (switching || location.origin === target) return;
       switching = true;
       const deadline = Date.now() + 600000;
@@ -130,8 +130,11 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
         button.disabled = !data.ready || !ip.value || data.busy;
         output.textContent = [data.job?.message, data.expiry && 'Chứng chỉ hết hạn ' + new Date(data.expiry).toLocaleString(),
           !data.ready && 'Cần nginx đang chạy và Certbot 5.4 trở lên.', !ip.value && 'Máy chủ chưa có IPv4 công khai.'].filter(Boolean).join(' ');
-        if (data.job?.ip && ['starting','running','succeeded'].includes(data.job.phase)) showLink(data.job.ip);
-        if (data.job?.phase === 'failed') { switching = false; link.hidden = true; }
+        const pending = data.job?.ip && ['starting', 'running'].includes(data.job.phase);
+        if (pending) showLink(new URL(`https://${data.job.ip}:${data.httpsPort}`).origin);
+        else if (data.activeOrigin && data.expiry) showLink(data.activeOrigin);
+        else link.hidden = true;
+        if (data.job?.phase === 'failed') switching = false;
         if (data.busy) setTimeout(loadSSL, 3500);
       } catch (error) { button.disabled = true; output.textContent = link.hidden ? error.message : 'Đang chờ HTTPS. Trang sẽ tự chuyển khi kết nối sẵn sàng.'; }
     }
@@ -143,8 +146,8 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
         csrf = (await call('ssl-status')).csrf;
         const result = await call('ssl-issue', { ip: ip.value, agree: true });
         output.textContent = result.message;
-        showLink(ip.value);
-        followHTTPS(ip.value);
+        showLink(result.origin);
+        followHTTPS(result.origin);
         setTimeout(loadSSL, 2500);
       } catch (error) { output.textContent = error.message; button.disabled = false; }
     });
@@ -237,8 +240,17 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
       if (blacklistPage) { document.querySelector('#blacklist-summary').textContent = error.message || 'Unable to load blocked IP addresses.'; lockBlacklist(); }
       document.querySelectorAll('form button, #check-update, #native-check').forEach(button => { button.disabled = true; });
       document.querySelector('#provider-refresh').disabled = true;
+      if ([401, 403].includes(error.status)) {
+        if (providersPage) {
+          watchingJob = providerImportPending = false;
+          providerJobId = providerPendingId = providerPendingVisibility = undefined;
+          providerError = error.message;
+          i18n.text(document.querySelector('#provider-job'), () => providerError);
+          lockProvider();
+        }
+        clearTimeout(timer); message(error.message); return;
+      }
       if (providersPage) lockProvider();
-      if ([401, 403].includes(error.status)) { clearTimeout(timer); message(error.message); return; }
       reconnecting = true;
       message('Tạm mất kết nối với dịch vụ. Đang chờ kết nối lại để kiểm tra trạng thái.');
       scheduleRefresh(error.status === 429 ? 60000 : 5000);
@@ -247,10 +259,18 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
   function draw(data) {
     if (data.csrf) csrf = data.csrf;
     available = data.available;
+    if (providerJobId && data.job?.id !== providerJobId) {
+      watchingJob = false;
+      providerJobId = providerPendingId = providerPendingVisibility = undefined;
+      providerError = 'Cấu hình đã thay đổi. Vui lòng tải lại danh sách trước khi lưu.';
+      if (providerImportPending) i18n.text(document.querySelector('#provider-import-status'), providerError);
+      providerImportPending = false;
+      message(providerError);
+    }
     const running = ['starting', 'running'].includes(data.job?.phase);
     if (['succeeded', 'failed'].includes(data.job?.phase)) {
       if (watchingJob && data.job.message) message(data.job.message);
-      watchingJob = false;
+      watchingJob = false; providerJobId = undefined;
     }
     const locked = running || watchingJob || data.job?.recoveryRequired;
     document.querySelectorAll('form button').forEach(button => { button.disabled = busy || !available || locked; });
@@ -286,7 +306,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
       if (data.job?.phase === 'failed') { providerPendingId = undefined; providerPendingVisibility = undefined; }
       renderProviderVisibility(savedProvider);
       i18n.text(document.querySelector('#provider-info'), () => (providerData.supported ? providerData.visibilityError || '' : providerData.reason || 'Chưa đọc được cấu hình nhà cung cấp.'));
-      i18n.text(document.querySelector('#provider-job'), () => (data.job?.type === 'providers' && data.job.phase !== 'succeeded' ? data.job.message || '' : ''));
+      i18n.text(document.querySelector('#provider-job'), () => providerError || (data.job?.type === 'providers' && data.job.phase !== 'succeeded' ? data.job.message || '' : ''));
       lockProvider(); return;
     }
     if (nativePage) {
@@ -345,6 +365,9 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     document.querySelector('#native-form [name=acknowledge]').checked = false;
     drawNativeTarget();
   });
+  function providerOperationPending() {
+    return providerSubmitting || providerImportPending || watchingJob || providerPendingId !== undefined;
+  }
   function lockProvider() {
     const locked = !available || providerLocked || !providerData?.supported || providerImportPending || watchingJob;
     const disabled = busy || locked || providerSubmitting || providerImportPending || watchingJob;
@@ -354,7 +377,8 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     providerForm.querySelectorAll('input, button').forEach(control => { control.disabled = locked || busy && (!automaticScanning || control.tagName === 'BUTTON'); });
     document.querySelector('#provider-new').disabled = disabled;
     providerList.querySelectorAll('button').forEach(button => { button.disabled = disabled || button.dataset.editable !== 'true'; });
-    document.querySelector('#provider-refresh').disabled = busy || !available || providerLocked;
+    document.querySelector('#provider-refresh').disabled = busy || providerOperationPending();
+    document.querySelector('#provider-editor-close').disabled = providerOperationPending();
     providerForm.elements.remove.disabled = disabled || !selectedProviderId;
     document.querySelector('#provider-add-model').disabled = disabled || modelRows().length >= maximumProviderModels;
     providerForm.elements.apiKey.disabled = locked || busy && !automaticScanning || providerForm.elements.clearKey.checked;
@@ -369,7 +393,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     document.querySelector('#provider-visibility-reload').disabled = disabled || providerPendingId !== undefined;
     const noModels = !visibilityModels.querySelector('input');
     document.querySelectorAll('#provider-visibility-controls input, #provider-visibility-controls .visibility-bulk').forEach(control => { control.disabled = disabled || noModels; });
-    if (providersPage && window.parent !== window) window.parent.postMessage({ type: 'web-login-provider-pending', pending: providerSubmitting || providerImportPending || watchingJob || providerLocked || providerPendingId !== undefined }, location.origin);
+    if (providersPage && window.parent !== window) window.parent.postMessage({ type: 'web-login-provider-pending', pending: providerOperationPending() }, location.origin);
   }
   function applyProviderVisibility() {
     if (!providerVisibilityRetry) return true;
@@ -523,7 +547,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     (deleting ? document.querySelector('#provider-editor-close') : providerForm.elements[provider ? 'providerName' : 'providerId']).focus({ preventScroll: true });
   }
    function closeProviderEditor() {
-     if (!providerEditor.open || providerSubmitting || providerPendingId !== undefined || watchingJob || providerLocked) return;
+     if (!providerEditor.open || providerOperationPending()) return;
     const previousId = selectedProviderId;
     clearTimeout(autoScanTimer); connectionVersion++; scannedVersion = -1;
     providerEditor.close(); noticeHome.insertBefore(notice, noticeAnchor);
@@ -599,6 +623,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     clearTimeout(autoScanTimer); connectionVersion++; scannedVersion = -1;
     const provider = providerData?.providers?.find(provider => provider.id === id);
     selectedProviderId = provider?.id || '';
+    providerError = ''; i18n.text(document.querySelector('#provider-job'), '');
     providerRevision = providerData?.revision;
     providerForm.reset();
     providerForm.elements.providerId.value = provider?.id || ''; providerForm.elements.providerId.readOnly = Boolean(provider);
@@ -702,7 +727,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
   }
   document.querySelector('#provider-scan-models').addEventListener('click', scanModels);
   window.addEventListener('pagehide', () => { clearTimeout(toastTimer); clearTimeout(autoScanTimer); clearTimeout(timer); notice.hidden = true; });
-  window.addEventListener('beforeunload', event => { if (providersPage && (providerSubmitting || providerImportPending || watchingJob || providerLocked || providerPendingId !== undefined)) { event.preventDefault(); event.returnValue = ''; } });
+  window.addEventListener('beforeunload', event => { if (providersPage && (providerOperationPending())) { event.preventDefault(); event.returnValue = ''; } });
   window.addEventListener('pageshow', event => { if (event.persisted) refreshWithRetry(); });
   providerForm.addEventListener('submit', async event => {
     event.preventDefault(); if (!providerEditor.open || busy || !available || !providerData?.supported || providerLocked) return;
@@ -715,15 +740,17 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     else fields.provider = { id, name: providerForm.elements.providerName.value.trim(), baseURL: providerForm.elements.baseURL.value.trim(), apiKey: providerForm.elements.apiKey.value.trim(), clearKey: providerForm.elements.clearKey.checked, allowHttp: providerForm.elements.allowHttp.checked,
       models: modelRows().filter(row => row.querySelector('[data-model-selected]').checked).map(row => Object.fromEntries([...row.querySelectorAll('[data-model-field]')].map(input => [input.dataset.modelField, input.value.trim()]))) };
     if (!remove && !fields.provider.models.length) { message('Hãy chọn ít nhất một model trước khi lưu nhà cung cấp.'); return; }
-    busy = true; providerSubmitting = true; lockProvider();
+    busy = true; providerSubmitting = true; providerError = ''; lockProvider();
+    i18n.text(document.querySelector('#provider-job'), 'Đang xử lý một tác vụ quản trị. Vui lòng chờ.');
     try {
       try { readModelPreferences(localStorage); }
       catch { throw new Error('Không truy cập được bộ nhớ trình duyệt. Hãy cho phép lưu trữ rồi thử lại.'); }
-      await refresh();
+      const state = await call('status');
+      csrf = state.csrf;
       const data = await call(remove ? 'provider-remove' : 'provider-save', fields);
       providerForm.elements.apiKey.value = ''; providerForm.elements.acknowledge.checked = false;
-      watchingJob = true; providerPendingId = id; providerPendingVisibility = visibility; message(data.message);
-    } catch (error) { message(error.message); }
+      watchingJob = true; providerJobId = data.jobId; providerPendingId = id; providerPendingVisibility = visibility; message(data.message);
+    } catch (error) { providerError = error.message; i18n.text(document.querySelector('#provider-job'), () => providerError); message(providerError); }
     finally { busy = false; providerSubmitting = false; refreshWithRetry(); }
   });
   function validateProviderBackup(backup, importing = true) {
@@ -819,7 +846,7 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
       // The imported file cannot grant HTTP consent.
       const providers = providerImportBackup.providers.map(provider => ({ ...provider, allowHttp: new URL(provider.baseURL).protocol === 'http:' }));
       const data = await call('provider-import', { revision: providerData.revision, acknowledge: true, providers });
-      watchingJob = true; providerImportPending = true;
+      watchingJob = true; providerJobId = data.jobId; providerImportPending = true;
       document.querySelector('#provider-import-status').textContent = 'Import running. Waiting for the providers job and OpenCode configuration reload.';
       clearProviderImport(); message(data.message || 'Provider import started.');
     } catch {
@@ -827,7 +854,14 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
       document.querySelector('#provider-import-status').textContent = 'Import was not confirmed. Checking server job status; do not retry until the current operation is resolved.';
     } finally { busy = false; providerSubmitting = false; lockProvider(); refreshWithRetry(); }
   });
-  async function refresh() { if (blacklistPage) return refreshBlacklist(); draw(await call(nativePage ? 'opencode-status' : providersPage ? 'providers-status' : 'status')); }
+  async function refresh() {
+    if (blacklistPage) return refreshBlacklist();
+    const sequence = ++refreshSequence;
+    let data;
+    try { data = await call(nativePage ? 'opencode-status' : providersPage ? 'providers-status' : 'status'); }
+    catch (error) { if (sequence === refreshSequence) throw error; return; }
+    if (sequence === refreshSequence) draw(data);
+  }
   for (const [selector, operation] of [['#check-update', 'check'], ['#native-check', 'opencode-check']]) document.querySelector(selector).addEventListener('click', async event => {
     event.target.disabled = true;
     try { draw(await call(operation, {})); }

@@ -8,7 +8,7 @@ import { execFileSync, execFile } from 'node:child_process';
 import { createHash, timingSafeEqual, randomBytes } from 'node:crypto';
 import { readResponse, backendInfo } from './http-client.mjs';
 import { latestRelease, download, extractPackage, compareVersions, moduleFiles, repository, latestOpenCode, openCodeRelease, openCodeVersions, downloadOpenCode, validateOpenCodePackage, openCodePackage, openCodePlatforms, legacyOpenCodePackage, legacyOpenCodePlatforms, packageForOpenCode, supportedOpenCodeVersion, versionParts } from './update.mjs';
-import { normalizeConfig, publicIPv4Addresses } from './config.mjs';
+import { normalizeConfig, ipHTTPSOrigin, publicIPv4Addresses } from './config.mjs';
 import { parse, parseTree, modify, applyEdits } from 'jsonc-parser';
 import { maximumProviderModels, providerFailure, providerText, providerConnection, validModelID, fetchProviderModels } from './provider-models.mjs';
 
@@ -176,18 +176,25 @@ function providerFileUnlocked(context, request) {
   }
    if (!['save', 'remove', 'import'].includes(request.action) || request.revision !== revision(text)) throw providerFailure(409, 'Cấu hình đã thay đổi. Vui lòng tải lại danh sách trước khi lưu.');
    const imported = request.action === 'import' ? validateProviderImport(request.providers) : undefined;
-   if (imported) {
-      if (Object.keys(configured).length + imported.length > 100 || Object.values(configured).reduce((total, provider) => total + Object.keys(provider?.models || {}).length, 0) + imported.reduce((total, provider) => total + provider.models.length, 0) > 2000) throw providerFailure(422, 'Configuration is limited to 100 providers and 2000 models after import.');
-      if (imported.some(provider => Object.hasOwn(configured, provider.id))) throw providerFailure(409, 'An imported provider ID already exists. No providers were imported.');
-   }
+  if (imported?.some(provider => Object.hasOwn(configured, provider.id))) throw providerFailure(409, 'An imported provider ID already exists. No providers were imported.');
    const input = request.action === 'save' ? validateCustomProvider(request.provider) : { id: request.id };
    if (!imported && !validProviderID(input.id)) throw providerFailure(422, 'ID nhà cung cấp không hợp lệ.');
    const existing = imported || !Object.hasOwn(configured, input.id) ? undefined : configured[input.id];
+  if (request.action !== 'remove') {
+    const additions = imported || [input];
+    const providerCount = Object.keys(configured).length;
+    const modelCount = Object.values(configured).reduce((sum, provider) => sum + Object.keys(provider?.models || {}).length, 0);
+    const addedModels = additions.reduce((sum, provider) => sum + provider.models.length, 0) - Object.keys(existing?.models || {}).length;
+    if ((!existing && providerCount + additions.length > 100) || (addedModels > 0 && modelCount + addedModels > 2000)) {
+      throw providerFailure(422, 'Configuration is limited to 100 providers and 2000 models.');
+    }
+  }
    if (existing && existing[adapter] !== pkg) throw providerFailure(422, 'Nhà cung cấp này dùng kiểu cấu hình khác; không sửa qua biểu mẫu OpenAI-compatible.');
   if (request.action === 'save' && Object.keys(existing?.models || {}).length > maximumProviderModels) throw providerFailure(422, `Nhà cung cấp có hơn ${maximumProviderModels} model; cần sửa tệp để tránh bỏ sót model khi dùng biểu mẫu.`);
   if (request.action === 'remove' && !existing) throw providerFailure(404, 'Không tìm thấy nhà cung cấp trong tệp cấu hình này.');
-  if (request.action === 'remove' && typeof data.model === 'string' && data.model.startsWith(input.id + '/')) throw providerFailure(422, 'Nhà cung cấp đang được đặt làm model mặc định. Hãy đổi model mặc định trước khi xóa.');
-  if (request.action === 'save' && typeof data.model === 'string' && data.model.startsWith(input.id + '/') && !input.models.some(model => input.id + '/' + model.id === data.model)) throw providerFailure(422, 'Model đang được đặt làm mặc định chưa được chọn. Hãy giữ model đó hoặc đổi model mặc định trước khi lưu.');
+  const defaultModels = [data.model, data.small_model].filter(model => typeof model === 'string' && model.startsWith(input.id + '/'));
+  if (request.action === 'remove' && defaultModels.length) throw providerFailure(422, 'Nhà cung cấp đang được đặt làm model mặc định. Hãy đổi model mặc định trước khi xóa.');
+  if (request.action === 'save' && defaultModels.some(value => !input.models.some(model => input.id + '/' + model.id === value))) throw providerFailure(422, 'Model đang được đặt làm mặc định chưa được chọn. Hãy giữ model đó hoặc đổi model mặc định trước khi lưu.');
    const existingHeaders = context.major === 1 ? existing?.[options]?.headers : existing?.headers;
    const endpointChanged = request.action === 'save' && existing && existing[options]?.baseURL?.replace(/\/$/, '') !== input.baseURL;
    if (endpointChanged && (existing[options]?.apiKey || existing.env?.length || Object.keys(existingHeaders || {}).length) && !input.apiKey && !input.clearKey) throw providerFailure(422, 'Khi đổi Base URL, hãy nhập lại hoặc xóa API key để tránh gửi khóa cũ tới địa chỉ mới.');
@@ -206,14 +213,24 @@ function providerFileUnlocked(context, request) {
     const models = Object.fromEntries(input.models.map(model => [model.id, { ...(existing?.models?.[model.id] || {}), name: model.name }]));
     changes.push([[field, input.id, 'models'], models]);
     if (input.apiKey) changes.push([[field, input.id, options, 'apiKey'], `{file:${newKey}}`]);
-    if (input.clearKey) changes.push([[field, input.id, options, 'apiKey'], undefined], [[field, input.id, 'env'], []]);
+    if (input.clearKey) changes.push([[field, input.id, options, 'apiKey'], undefined]);
+    if (input.clearKey || (endpointChanged && existing.env?.length)) changes.push([[field, input.id, 'env'], []]);
     // Headers may carry credentials independently of settings.apiKey.
     if (existingHeaders && (endpointChanged || input.apiKey || input.clearKey)) {
       const headers = endpointChanged ? {} : Object.fromEntries(Object.entries(existingHeaders).filter(([name]) => !credentialHeader(name)));
       changes.push([[field, input.id, ...(context.major === 1 ? [options] : []), 'headers'], Object.keys(headers).length ? headers : undefined]);
     }
   }
-  let updated = text;
+   if (context.major === 1 && request.action !== 'remove') {
+     const ids = (imported || [input]).map(provider => provider.id);
+     if (Array.isArray(data.disabled_providers) && ids.some(id => data.disabled_providers.includes(id))) {
+       changes.push([['disabled_providers'], data.disabled_providers.filter(id => !ids.includes(id))]);
+     }
+     if (Array.isArray(data.enabled_providers) && ids.some(id => !data.enabled_providers.includes(id))) {
+       changes.push([['enabled_providers'], [...new Set([...data.enabled_providers, ...ids])]]);
+     }
+   }
+   let updated = text;
   for (const [path, value] of changes) updated = applyEdits(updated, modify(updated, path, value, { formattingOptions: { tabSize: 2, insertSpaces: true, eol: text.includes('\r\n') ? '\r\n' : '\n' } }));
    providerDocument(updated, field);
   mkdirSync(secretDirectory, { recursive: true, mode: 0o700 }); ownedProviderPath(secretDirectory, true, true);
@@ -264,7 +281,7 @@ export async function discoverProviderModels(context, request, dependencies) {
       if (dirname(key) !== directory || !/^[a-z0-9][a-z0-9_-]{0,79}\.key$/.test(key.slice(directory.length + 1))) throw providerFailure(422, 'Khóa dùng tham chiếu tệp ngoài module. Hãy nhập API key để quét model.');
       ownedProviderPath(directory, true, true); ownedProviderPath(key, false, true);
       connection.apiKey = providerRead(key).content.toString('utf8');
-    } else if (reference) connection.apiKey = reference;
+    } else if (reference) connection.apiKey = providerConnection({ ...input, apiKey: reference }).apiKey;
     else if (existing.env?.length) throw providerFailure(422, 'Khóa đang lấy từ môi trường OpenCode. Hãy nhập API key để quét model.');
   }
   const result = await fetchProviderModels(connection, dependencies);
@@ -302,7 +319,7 @@ async function providerWorker(config, context, request) {
 
 async function v1Providers(connection, probe = readResponse, path = '/provider') {
   const response = await probe({ ...connection, path }, { timeout: 5000, limit: 32 * 1024 * 1024 });
-  if (response.status !== 200) throw new Error('OpenCode v1 catalog unavailable');
+  if (response.status !== 200) throw Object.assign(new Error('OpenCode v1 catalog unavailable'), { status: response.status });
   const payload = JSON.parse(response.body), entries = path === '/provider' ? payload.all : payload.providers;
   if (!Array.isArray(entries)) throw new Error('Invalid OpenCode v1 catalog');
   return entries;
@@ -331,44 +348,62 @@ export async function builtinVisibilityProviders(config, { credentials = running
   return [{ id: provider.id, name: text(provider.name) ? provider.name : provider.id, models: [...models.values()] }];
 }
 
-async function providerReload(config, id, models, remove, baseURL, major) {
-  // v1 keeps global config cached after /global/dispose; restart to reread the file.
-  if (major === 1) command('systemctl', ['restart', config.backendService]);
-  const { password, username } = runningCredentials(config);
-  const headers = { authorization: 'Basic ' + Buffer.from(username + ':' + password).toString('base64') };
+export async function providerReload(config, id, models, remove, baseURL, major, {
+  run = (binary, args) => nativeRun(binary, args, { timeout: 60000 }), credentials = runningCredentials, probe = readResponse, wait = pause,
+} = {}) {
   const connection = { hostname: config.gateway.backendHost, port: config.gateway.backendPort };
-  if (major !== 1) {
-    const reload = await readResponse({ ...connection, path: '/api/location/reload', method: 'POST', headers }, { timeout: 8000 });
-    if (![200, 204].includes(reload.status)) throw new Error('OpenCode config reload failed');
+  const authorization = () => {
+    const { username, password } = credentials(config);
+    return 'Basic ' + Buffer.from(username + ':' + password).toString('base64');
+  };
+  let headers;
+  if (major === 1) {
+    // OpenCode v1 reads global provider settings at startup.
+    await run('systemctl', ['restart', config.backendService]);
+    const deadline = Date.now() + 30000;
+    do {
+      try {
+        const auth = authorization();
+        const info = await backendInfo(config.gateway, auth, { timeout: 1500, probe });
+        if (info.major === 1) { headers = { authorization: auth }; break; }
+      } catch {}
+      if (Date.now() >= deadline) break;
+      await wait(500);
+    } while (Date.now() < deadline);
+    if (!headers) throw new Error('OpenCode v1 did not restart');
   } else {
-    let ready = false;
-    for (let attempt = 0; attempt < 10 && !ready; attempt++) {
-      try { ready = (await backendInfo(config.gateway, headers.authorization, { timeout: 1500 })).major === 1; } catch {}
-      if (!ready) await pause(200);
-    }
-    if (!ready) throw new Error('OpenCode v1 did not restart');
+    headers = { authorization: authorization() };
+    const reload = await probe({ ...connection, path: '/api/location/reload', method: 'POST', headers }, { timeout: 8000 });
+    if (![200, 204].includes(reload.status)) throw new Error('OpenCode config reload failed');
   }
   if (!id) return;
-  for (let attempt = 0; attempt < 10; attempt++) {
+  const catalogDeadline = Date.now() + 15000;
+  for (let attempt = 0; attempt < 10 && Date.now() < catalogDeadline; attempt++) {
     if (major === 1) {
-      const catalog = await v1Providers({ ...connection, headers });
+      let catalog;
+      try { catalog = await v1Providers({ ...connection, headers }, probe); }
+      catch (error) {
+        if (error.status >= 400 && error.status < 500 && ![408, 429].includes(error.status)) throw error;
+        await wait(200);
+        continue;
+      }
       const targets = Array.isArray(id) ? id : [{ id, models, baseURL }];
       if (targets.every(target => {
         const provider = catalog.find(item => item?.id === target.id);
-        return remove ? !provider : provider?.options?.baseURL?.replace(/\/$/, '') === target.baseURL && target.models.every(model => Object.hasOwn(provider.models || {}, model.id));
+        return remove ? !provider : provider && (!target.baseURL || provider.options?.baseURL?.replace(/\/$/, '') === target.baseURL) && target.models.every(model => Object.hasOwn(provider.models || {}, model.id));
       })) return;
-      await pause(200);
+      await wait(200);
       continue;
     }
-    const response = await readResponse({ ...connection, path: '/api/provider/' + encodeURIComponent(id), headers }, { timeout: 1500, limit: 1024 * 1024 });
+    const response = await probe({ ...connection, path: '/api/provider/' + encodeURIComponent(id), headers }, { timeout: 1500, limit: 1024 * 1024 });
     if (remove && response.status === 404) return;
     if (!remove && response.status === 200) {
       const payload = JSON.parse(response.body), provider = payload.data || payload;
-      const catalog = await readResponse({ ...connection, path: '/api/model', headers }, { timeout: 1500, limit: 4 * 1024 * 1024 });
+      const catalog = await probe({ ...connection, path: '/api/model', headers }, { timeout: 1500, limit: 4 * 1024 * 1024 });
       const result = JSON.parse(catalog.body), entries = result.data || result;
-      if (provider.id === id && provider.activation === 'enabled' && provider.settings?.baseURL?.replace(/\/$/, '') === baseURL && Array.isArray(entries) && models.every(model => entries.some(item => item.providerID === id && item.id === model.id && item.enabled !== false))) return;
+      if (provider.id === id && provider.activation === 'enabled' && (!baseURL || provider.settings?.baseURL?.replace(/\/$/, '') === baseURL) && Array.isArray(entries) && models.every(model => entries.some(item => item.providerID === id && item.id === model.id && item.enabled !== false))) return;
     }
-    await pause(200);
+    await wait(200);
   }
   throw new Error('Provider configuration was not applied');
 }
@@ -610,10 +645,17 @@ export function createAdminController(config, dependencies = {}) {
   const currentVersion = () => JSON.parse(readFileSync(join(config.installDirectory, 'package.json'), 'utf8')).version;
   const preferences = () => json(preferencesPath, { automatic: false, channel: 'stable' });
   const setJob = job => atomic(jobPath, JSON.stringify({ ...job, updated: Date.now() }) + '\n');
+  const interrupted = json(jobPath, null);
+  if (interrupted?.type === 'providers' && ['starting', 'running'].includes(interrupted.phase)) {
+    const recoveryRequired = interrupted.recoveryRequired !== false;
+    setJob({ ...interrupted, phase: 'failed', recoveryRequired, message: recoveryRequired
+      ? 'Tác vụ provider bị gián đoạn. Cần quản trị viên kiểm tra và khôi phục cấu hình từ bản sao lưu trước khi tiếp tục.'
+      : 'Không lưu được nhà cung cấp. Kiểm tra cấu hình và thử lại.' });
+  }
   const job = () => {
     const value = json(jobPath, null);
     if (['starting', 'running'].includes(value?.phase) && Date.now() - value.started > (value.type === 'opencode-update' ? 30 : 15) * 60000) {
-      setJob({ ...value, phase: 'failed', recoveryRequired: value.type === 'opencode-update', message: 'Tác vụ bị gián đoạn hoặc quá thời gian. Kiểm tra dịch vụ và bản sao lưu trước khi thử lại.' });
+      setJob({ ...value, phase: 'failed', recoveryRequired: value.recoveryRequired === true || value.type === 'opencode-update', message: 'Tác vụ bị gián đoạn hoặc quá thời gian. Kiểm tra dịch vụ và bản sao lưu trước khi thử lại.' });
       return json(jobPath, null);
     }
     return value;
@@ -636,7 +678,10 @@ export function createAdminController(config, dependencies = {}) {
   const providerExists = dependencies.providerExists || (async (id, major) => {
     const { password, username } = runningCredentials(config);
     const connection = { hostname: config.gateway.backendHost, port: config.gateway.backendPort, headers: { authorization: 'Basic ' + Buffer.from(username + ':' + password).toString('base64') } };
-    if (major === 1) return (await v1Providers(connection)).some(item => item?.id === id);
+    if (major === 1) {
+      const ids = new Set(Array.isArray(id) ? id : [id]);
+      return (await v1Providers(connection)).some(item => ids.has(item?.id));
+    }
     const response = await readResponse({ ...connection, path: '/api/provider/' + encodeURIComponent(id) }, { timeout: 2000, limit: 1024 * 1024 });
     if (![200, 404].includes(response.status)) throw new Error('Provider lookup failed');
     return response.status === 200;
@@ -663,7 +708,7 @@ export function createAdminController(config, dependencies = {}) {
     const value = job();
     return { status: 200, available: true, version: currentVersion(), repository, preferences: preferences(),
       release: cachedRelease && { version: cachedRelease.version, url: cachedRelease.url }, checked, checkError,
-      job: value && { type: value.type, phase: value.phase, version: value.version, message: value.message, updated: value.updated, recoveryRequired: value.recoveryRequired === true } };
+      job: value && { type: value.type, id: value.id, phase: value.phase, version: value.version, message: value.message, updated: value.updated, recoveryRequired: value.recoveryRequired === true } };
   };
   async function checkNative() {
     if (nativeChecking) return nativeChecking;
@@ -697,9 +742,10 @@ export function createAdminController(config, dependencies = {}) {
       canUpdate: Boolean(info.supported && !busy() && (newer || info.pendingRestart)) } };
   }
   async function providersStatus() {
+    const state = status();
     try {
       const context = await getProviderContext(), result = await runProvider(context, { action: 'read' });
-      if (result.status !== 200) return { ...status(), providers: { supported: false, reason: result.message } };
+      if (result.status !== 200) return { ...state, providers: { supported: false, reason: result.message } };
       const catalog = (result.providers || []).map(({ id, name, models }) => ({ id, name, models: (models || []).map(({ id, name }) => ({ id, name })) }));
       let visibilityError = '';
       try {
@@ -709,33 +755,44 @@ export function createAdminController(config, dependencies = {}) {
           else catalog.push(provider);
         }
       } catch { visibilityError = 'Built-in model catalog unavailable. Custom provider visibility is still available.'; }
-      return { ...status(), providers: { ...result, visibilityProviders: catalog, visibilityError } };
-    } catch (error) { return { ...status(), providers: { supported: false, reason: error.publicMessage || 'Chưa đọc được cấu hình nhà cung cấp. Kiểm tra quyền tệp và dịch vụ OpenCode.' } }; }
+      return { ...state, providers: { ...result, visibilityProviders: catalog, visibilityError } };
+    } catch (error) { return { ...state, providers: { supported: false, reason: error.publicMessage || 'Chưa đọc được cấu hình nhà cung cấp. Kiểm tra quyền tệp và dịch vụ OpenCode.' } }; }
   }
-  async function changeProvider(context, fields, input, remove, credential, importing = false) {
-    let saved, dispatched = false;
+  async function changeProvider(context, fields, input, remove, credential, importing, jobId) {
+    const update = data => setJob({ ...data, type: 'providers', id: jobId });
+    let saved, previous, wasActive, dispatched = false;
     try {
       if (!credentialUnchanged(credential)) throw providerFailure(401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
       const current = await runProvider(context, { action: 'read' });
       if (current.status !== 200) throw providerFailure(current.status, current.message);
       if (importing) {
         if (current.revision !== fields.revision) throw providerFailure(409, 'Configuration changed before import.');
-        for (const provider of input) {
-          if (current.providers.some(existing => existing.id === provider.id) || await providerExists(provider.id, context.major)) throw providerFailure(409, 'An imported provider ID is already in use. No providers were imported.');
+        const ids = input.map(provider => provider.id);
+        const conflict = () => providerFailure(409, 'An imported provider ID is already in use. No providers were imported.');
+        if (current.providers.some(provider => ids.includes(provider.id))) throw conflict();
+        if (context.major === 1) {
+          if (await providerExists(ids, 1)) throw conflict();
+        } else {
+          for (const id of ids) if (await providerExists(id, context.major)) throw conflict();
         }
-      } else if (!remove && !current.providers.some(provider => provider.id === input.id) && await providerExists(input.id, context.major)) throw providerFailure(409, 'ID này đã được OpenCode hoặc cấu hình khác sử dụng. Hãy chọn một ID tùy chỉnh mới.');
+      } else {
+        if (current.revision !== fields.revision) throw providerFailure(409, 'Cấu hình đã thay đổi. Vui lòng tải lại danh sách trước khi lưu.');
+        previous = current.providers.find(provider => provider.id === input.id);
+        wasActive = await providerExists(input.id, context.major);
+        if (!remove && !previous && wasActive) throw providerFailure(409, 'ID này đã được OpenCode hoặc cấu hình khác sử dụng. Hãy chọn một ID tùy chỉnh mới.');
+      }
       if (!credentialUnchanged(credential)) throw providerFailure(401, 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.');
-      setJob({ type: 'providers', phase: 'running', started: Date.now(), context, recoveryRequired: true,
+      update({ phase: 'running', started: Date.now(), context, recoveryRequired: true,
         message: 'Đang áp dụng cấu hình provider; cần kiểm tra khôi phục nếu tác vụ bị gián đoạn.' });
       dispatched = true;
       saved = await runProvider(context, importing ? { action: 'import', providers: input, revision: fields.revision } : remove ? { action: 'remove', id: input.id, revision: fields.revision } : { action: 'save', provider: input, revision: fields.revision });
       if (saved.status !== 200) throw providerFailure(saved.status, saved.message);
-      setJob({ type: 'providers', phase: 'running', started: Date.now(), context, backup: saved.backup, recoveryRequired: true, message: 'Đã lưu tệp riêng; đang tải lại cấu hình và kiểm tra model trong OpenCode.' });
+      update({ phase: 'running', started: Date.now(), context, backup: saved.backup, recoveryRequired: true, message: 'Đã lưu tệp riêng; đang tải lại cấu hình và kiểm tra model trong OpenCode.' });
       if (importing && context.major === 1) await reloadProvider(input, [], false, undefined, 1);
       else if (importing) {
         for (const provider of input) await reloadProvider(provider.id, provider.models, false, provider.baseURL, context.major);
       } else await reloadProvider(input.id, input.models || [], remove, input.baseURL, context.major);
-      setJob({ type: 'providers', phase: 'succeeded', message: remove ? 'Đã xóa nhà cung cấp tùy chỉnh và tải lại cấu hình OpenCode.' : 'Đã lưu nhà cung cấp tùy chỉnh; model đã xuất hiện trong OpenCode. Tải lại giao diện để chọn model.' });
+      update({ phase: 'succeeded', message: remove ? 'Đã xóa nhà cung cấp tùy chỉnh và tải lại cấu hình OpenCode.' : 'Đã lưu nhà cung cấp tùy chỉnh; model đã xuất hiện trong OpenCode. Tải lại giao diện để chọn model.' });
     } catch (error) {
       let restored = !saved?.backup && (!dispatched || saved !== undefined);
       if (saved?.backup) {
@@ -745,11 +802,11 @@ export function createAdminController(config, dependencies = {}) {
           if (restored) {
             if (importing && context.major === 1) await reloadProvider(input, [], true, undefined, 1);
             else if (importing) for (const provider of input) await reloadProvider(provider.id, [], true, undefined, context.major);
-            else await reloadProvider(undefined, [], false, undefined, context.major);
+            else await reloadProvider(input.id, previous?.models || [], !wasActive, previous?.baseURL?.replace(/\/$/, ''), context.major);
           }
         } catch { restored = false; }
       }
-      setJob({ type: 'providers', phase: 'failed', context: saved?.backup || !restored ? context : undefined, backup: saved?.backup,
+      update({ phase: 'failed', context: saved?.backup || !restored ? context : undefined, backup: saved?.backup,
         recoveryRequired: !restored,
         message: saved?.backup ? restored ? 'Không áp dụng được provider; đã khôi phục cấu hình trước đó.' : 'Không áp dụng được provider; cần kiểm tra cấu hình và bản sao lưu riêng trên máy chủ.' : error.publicMessage || 'Không lưu được nhà cung cấp. Kiểm tra cấu hình và thử lại.' });
     }
@@ -769,7 +826,13 @@ export function createAdminController(config, dependencies = {}) {
         const certificate = `/etc/letsencrypt/live/${config.name}-ip/fullchain.pem`;
         const expiry = existsSync(certificate) ? new X509Certificate(readFileSync(certificate)).validTo : null;
         const ready = tlsToolsReady();
-        return { status: 200, available: true, ready, ips: publicIPv4Addresses(), expiry, busy: busy(), job: current?.type === 'ssl' ? { phase: current.phase, message: current.message, ip: current.ip } : null };
+        const ips = publicIPv4Addresses();
+        const activeOrigin = config.gateway.publicOrigins.find(origin => {
+          const url = new URL(origin);
+          return url.protocol === 'https:' && ips.includes(url.hostname);
+        });
+        return { status: 200, available: true, ready, ips, httpsPort: config.gateway.port, activeOrigin,
+          expiry, busy: busy(), job: current?.type === 'ssl' ? { phase: current.phase, message: current.message, ip: current.ip } : null };
       }
       if (operation === 'status') return status();
       if (operation === 'check') { await check(true); return status(); }
@@ -789,7 +852,7 @@ export function createAdminController(config, dependencies = {}) {
           setJob({ type: 'ssl', phase: 'failed', message: 'Không khởi động được tác vụ SSL.' });
           return { status: 503, message: 'Không khởi động được tác vụ SSL.' };
         }
-        return { status: 202, message: 'Đã bắt đầu cấp chứng chỉ.' };
+        return { status: 202, origin: ipHTTPSOrigin(fields.ip, config.gateway.port), message: 'Đã bắt đầu cấp chứng chỉ.' };
       }
       if (operation === 'provider-export') {
         if (Object.keys(fields).some(key => key !== 'includeSecrets') || typeof fields.includeSecrets !== 'boolean') return { status: 422, message: 'Export requires boolean includeSecrets.' };
@@ -831,9 +894,10 @@ export function createAdminController(config, dependencies = {}) {
         } catch (error) { return { status: error.status || 503, message: error.publicMessage || 'Chưa xác định được cấu hình OpenCode để lưu provider.' }; }
         if (!credentialUnchanged(credential)) return { status: 401, message: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.' };
         if (busy()) return { status: 409, message: 'Đang xử lý một tác vụ quản trị. Vui lòng chờ.' };
-        setJob({ type: 'providers', phase: 'running', started: Date.now(), message: remove ? 'Đang xóa nhà cung cấp và tải lại cấu hình OpenCode.' : 'Đang sao lưu và lưu nhà cung cấp tùy chỉnh.' });
-        setTimeout(() => changeProvider(context, { revision: fields.revision }, input, remove, credential, importing).catch(() => {}), 100);
-        return { status: 202, message: 'Đã nhận yêu cầu. Trang sẽ theo dõi việc lưu và tải lại cấu hình OpenCode.' };
+        const jobId = randomBytes(12).toString('hex');
+        setJob({ type: 'providers', id: jobId, phase: 'running', recoveryRequired: false, started: Date.now(), message: remove ? 'Đang xóa nhà cung cấp và tải lại cấu hình OpenCode.' : 'Đang sao lưu và lưu nhà cung cấp tùy chỉnh.' });
+        setTimeout(() => changeProvider(context, { revision: fields.revision }, input, remove, credential, importing, jobId).catch(() => {}), 100);
+        return { status: 202, jobId, message: 'Đã nhận yêu cầu. Trang sẽ theo dõi việc lưu và tải lại cấu hình OpenCode.' };
       }
       if (['opencode-update', 'opencode-install'].includes(operation)) {
         if (fields.acknowledge !== true) return { status: 422, message: 'Vui lòng xác nhận đã lưu công việc và đồng ý khởi động lại OpenCode.' };
@@ -906,7 +970,6 @@ export async function serveAdmin(config) {
   const controller = createAdminController(config);
   const oldJob = json(join(paths(config).state, 'job.json'), null);
   if (oldJob?.type === 'password' && oldJob.phase === 'running') atomic(join(paths(config).state, 'job.json'), JSON.stringify({ type: 'password', phase: 'failed', message: 'Tác vụ đổi mật khẩu bị gián đoạn. Kiểm tra dịch vụ và đăng nhập lại.', updated: Date.now() }));
-  if (oldJob?.type === 'providers' && ['starting', 'running'].includes(oldJob.phase)) atomic(join(paths(config).state, 'job.json'), JSON.stringify({ ...oldJob, phase: 'failed', recoveryRequired: true, message: 'Tác vụ provider bị gián đoạn. Cần quản trị viên kiểm tra và khôi phục cấu hình từ bản sao lưu trước khi tiếp tục.', updated: Date.now() }));
   const directory = dirname(config.socket);
   const info = lstatSync(directory);
   if (!info.isDirectory() || info.uid !== 0 || info.mode & 0o027) throw new Error('Unsafe admin socket directory');

@@ -1,5 +1,7 @@
 import http from 'node:http';
 import net from 'node:net';
+import { gzip } from 'node:zlib';
+import { promisify } from 'node:util';
 import { networkInterfaces } from 'node:os';
 import { readFileSync } from 'node:fs';
 import { randomBytes, timingSafeEqual, createHmac, createHash } from 'node:crypto';
@@ -8,9 +10,25 @@ import { readResponse, backendInfo } from './http-client.mjs';
 import { adminCall } from './admin-client.mjs';
 import { bootstrap, languages, localeCatalog, localizeHTML, requestLocale, translate } from './i18n-server.mjs';
 
-import { normalizeConfig, publicIPv4Addresses } from './config.mjs';
+import { normalizeConfig, ipHTTPSOrigin, publicIPv4Addresses } from './config.mjs';
 
 export { configFromEnv, normalizeConfig } from './config.mjs';
+
+const gzipAsync = promisify(gzip);
+const privateField = /^(?:apikey|authorization|proxyauthorization|xapikey|xauthtoken|accesstoken|refreshtoken|token|password|clientsecret|secretkey|secret|cookie|setcookie)$/i;
+
+function redactConfig(value, depth = 0) {
+  if (depth > 64) throw new Error('Configuration response too deep');
+  if (Array.isArray(value)) {
+    for (const item of value) redactConfig(item, depth + 1);
+  } else if (value && typeof value === 'object') {
+    for (const key of Object.keys(value)) {
+      if (privateField.test(key.replace(/[-_]/g, ''))) value[key] = '[redacted]';
+      else redactConfig(value[key], depth + 1);
+    }
+  }
+  return value;
+}
 
 export function createLoginServer(options = {}) {
   const config = normalizeConfig(options);
@@ -40,6 +58,9 @@ export function createLoginServer(options = {}) {
   const adminAssets = new Map(['admin-ui.js', 'model-visibility.mjs', 'settings-hook.js', 'settings-hook.css'].map(file => [file, readFileSync(new URL(file, import.meta.url), 'utf8')]));
   const state = new SecurityStore(config.statePath);
   const shutdown = new AbortController();
+  const pendingCatalogs = new Map();
+  const recentCatalogs = new Map();
+  let catalogGeneration = 0;
   const csrfKey = state.csrfKey;
   const headers = {
     'cache-control': 'no-store',
@@ -282,15 +303,109 @@ export function createLoginServer(options = {}) {
     timer.unref();
     target.once('close', () => clearInterval(timer));
   }
+  async function loadCatalog(path, headers, compress, signal) {
+    const response = await readResponse({ hostname: backendHost, port: backendPort, path, headers }, {
+      signal, timeout: 15000, limit: 16 * 1024 * 1024, binary: true,
+    });
+    const result = endToEndHeaders(response.headers);
+    delete result['www-authenticate']; delete result['set-cookie'];
+    if (response.status === 206) throw new Error('Incomplete catalog');
+    if (response.status !== 200) return { ...response, headers: result };
+    if (result['content-encoding']) throw new Error('Unexpected catalog encoding');
+    let body = Buffer.from(JSON.stringify(redactConfig(JSON.parse(response.body))));
+    if (compress && body.length >= 4096) {
+      body = await gzipAsync(body, { level: 3 });
+      result['content-encoding'] = 'gzip';
+    }
+    if (result.vary !== '*') result.vary = [result.vary, 'Accept-Encoding'].filter(Boolean).join(', ');
+    for (const key of ['etag', 'content-md5', 'digest']) delete result[key];
+    result['content-type'] = 'application/json; charset=utf-8';
+    result['content-length'] = body.length;
+    return { status: 200, headers: result, body };
+  }
+
+  function invalidateCatalogs() {
+    recentCatalogs.clear();
+    catalogGeneration++;
+  }
+
+  async function checkedCatalog(key, path, headers, compress, signal) {
+    const generation = catalogGeneration;
+    const cached = recentCatalogs.get(key);
+    // OpenCode v1 exposes the active configuration cheaply, including project-specific model settings.
+    const configPath = '/config/providers' + new URL(path, 'http://localhost').search;
+    let fingerprint;
+    try {
+      const config = await readResponse({ hostname: backendHost, port: backendPort, path: configPath, headers }, {
+        signal, timeout: 3000, limit: 1024 * 1024, binary: true,
+      });
+      if (config.status === 200 && config.headers['content-type']?.includes('application/json') && Array.isArray(JSON.parse(config.body).providers)) {
+        fingerprint = createHash('sha256').update(config.body).digest('hex');
+      }
+    } catch { /* The full catalog remains authoritative if this check is unavailable. */ }
+    if (cached && fingerprint && cached.fingerprint === fingerprint && cached.expires > Date.now() && generation === catalogGeneration) return cached.reply;
+    recentCatalogs.delete(key);
+    const reply = await loadCatalog(path, headers, compress, signal);
+    if (fingerprint && generation === catalogGeneration && reply.status === 200 && reply.body.length <= 2 * 1024 * 1024 && !/no-store/i.test(reply.headers['cache-control'] || '')) {
+      if (recentCatalogs.size >= 6) recentCatalogs.delete(recentCatalogs.keys().next().value);
+      recentCatalogs.set(key, { fingerprint, reply, expires: Date.now() + 60000 });
+    }
+    return reply;
+  }
+
+  async function proxyCatalog(req, res, ctx, session, path, headers) {
+    // Navigation metadata changes between session pages, not the model catalog.
+    headers = { ...headers };
+    for (const name of ['referer', 'priority', 'sec-fetch-dest', 'sec-fetch-mode', 'sec-fetch-site', 'sec-fetch-user']) delete headers[name];
+    const encoding = /(?:^|,)\s*gzip\s*(?:;\s*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?\s*(?=,|$)/i.exec(req.headers['accept-encoding'] || '');
+    const compress = Boolean(encoding && (encoding[1] === undefined || Number(encoding[1]) > 0));
+    const key = createHash('sha256').update(JSON.stringify([catalogGeneration, session.id, path, Object.entries(headers).sort(([a], [b]) => a.localeCompare(b)), compress])).digest('hex');
+    let flight = pendingCatalogs.get(key);
+    if (!flight) {
+      const controller = new AbortController();
+      const promise = checkedCatalog(key, path, headers, compress, AbortSignal.any([controller.signal, shutdown.signal]));
+      flight = { promise, controller, readers: 0 };
+      pendingCatalogs.set(key, flight);
+    }
+    flight.readers++;
+    const release = () => {
+      if (--flight.readers === 0) {
+        pendingCatalogs.delete(key);
+        flight.controller.abort();
+      }
+    };
+    res.once('close', release);
+    try {
+      const reply = await flight.promise;
+      if (res.destroyed) return;
+      const value = cookies(req)[ctx.cookie];
+      if (state.state(ctx.ip).blocked || state.session(value, ctx.origin, false)?.id !== session.id) return reject(res, ctx, 401, 'Vui lòng đăng nhập lại.');
+      const outgoing = { ...reply.headers, ...responseHeaders(ctx) };
+      if (reply.status === 401) { state.revoke(value); outgoing['set-cookie'] = cookie(ctx, ctx.cookie, '', 0); }
+      res.writeHead(reply.status, outgoing); res.end(reply.body);
+    } catch {
+      if (!res.destroyed) reject(res, ctx, 502, 'Không tải được cấu hình OpenCode an toàn. Vui lòng thử lại.');
+    } finally {
+      if (!res.destroyed) { res.off('close', release); release(); }
+    }
+  }
   function proxy(req, res, ctx, session) {
     const path = upstreamPath(req, ctx);
     const normalized = canonicalPath(new URL(path, ctx.origin).pathname);
+    if (session && !['GET', 'HEAD', 'OPTIONS'].includes(req.method) && /^\/(?:global\/(?:config|dispose)|config|provider|auth|instance\/dispose)(?:\/|$)/.test(normalized)) {
+      invalidateCatalogs();
+      res.once('finish', invalidateCatalogs);
+    }
     const privateConfig = session && req.method === 'GET' && ['/api/provider', '/api/model', '/api/config', '/provider', '/model', '/config'].some(prefix => normalized === prefix || normalized.startsWith(prefix + '/'));
     const navigation = session && req.method === 'GET' && !path.startsWith('/api/') && req.headers.accept?.includes('text/html');
     const requestHeaders = upstreamHeaders(req, ctx, session);
     if (navigation || privateConfig) {
       requestHeaders['accept-encoding'] = 'identity';
       delete requestHeaders['if-none-match']; delete requestHeaders['if-modified-since'];
+    }
+    if (privateConfig && normalized === '/provider' && session.token.startsWith('basic:') && !req.headers['transfer-encoding'] && !Number(req.headers['content-length'])) {
+      delete requestHeaders.range; delete requestHeaders['if-range'];
+      return proxyCatalog(req, res, ctx, session, path, requestHeaders);
     }
     const request = http.request({ hostname: backendHost, port: backendPort, method: req.method, path, headers: requestHeaders, signal: shutdown.signal }, async (response) => {
       clearTimeout(headerTimer);
@@ -311,13 +426,7 @@ export function createLoginServer(options = {}) {
           if (response.headers['content-encoding']) throw new Error('Unexpected configuration encoding');
           let size = 0; const chunks = [];
           for await (const chunk of response) { size += chunk.length; if (size > limit) throw new Error('Configuration response too large'); chunks.push(chunk); }
-          const redact = (value, depth = 0) => {
-            if (depth > 64) throw new Error('Configuration response too deep');
-            if (Array.isArray(value)) return value.map(item => redact(item, depth + 1));
-            if (value && typeof value === 'object') return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, /^(?:apikey|authorization|proxyauthorization|xapikey|xauthtoken|accesstoken|refreshtoken|token|password|clientsecret|secretkey|secret|cookie|setcookie)$/i.test(key.replace(/[-_]/g, '')) ? '[redacted]' : redact(item, depth + 1)]));
-            return value;
-          };
-          const body = JSON.stringify(redact(JSON.parse(Buffer.concat(chunks).toString())));
+          const body = JSON.stringify(redactConfig(JSON.parse(Buffer.concat(chunks).toString())));
           for (const key of ['content-length', 'etag', 'content-md5', 'digest']) delete result[key];
           result['content-type'] = 'application/json; charset=utf-8';
           res.writeHead(200, result); res.end(body);
@@ -378,7 +487,7 @@ export function createLoginServer(options = {}) {
       res.end(req.method === 'HEAD' ? undefined : asset); return;
     }
     if (['/web-login/ssl', '/web-login/general', '/web-login/password', '/web-login/updates', '/web-login/opencode', '/web-login/providers', '/web-login/blacklist', '/web-login/transfer'].includes(url.pathname) && ['GET', 'HEAD'].includes(req.method)) {
-      const tlsDestinations = url.pathname === '/web-login/ssl' ? publicIPv4Addresses().map(ip => ' https://' + ip).join('') : '';
+      const tlsDestinations = url.pathname === '/web-login/ssl' ? publicIPv4Addresses().map(ip => ' ' + ipHTTPSOrigin(ip, port)).join('') : '';
       res.writeHead(200, { ...responseHeaders(ctx), 'x-frame-options': 'SAMEORIGIN', 'content-type': 'text/html; charset=utf-8',
         'content-security-policy': "default-src 'none'; script-src 'self'; connect-src 'self'" + tlsDestinations + "; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'" + (url.pathname === '/web-login/general' ? "; frame-src 'self'" : '') });
       const html = url.searchParams.get('embedded') === '1' ? adminPage.replace('data-web-login-page', 'data-web-login-page data-embedded') : adminPage;
@@ -470,6 +579,7 @@ export function createLoginServer(options = {}) {
         picked.revision = fields.revision; picked.providers = fields.providers;
       }
       const result = await adminCall(config.adminSocket, operation, picked, { signal: shutdown.signal });
+      if (result.status === 202 && ['provider-save', 'provider-remove', 'provider-import', 'password', 'update', 'opencode-update', 'opencode-install'].includes(operation)) invalidateCatalogs();
       if (operation !== 'password' && (!state.session(cookies(req)[ctx.cookie], ctx.origin, false) || state.state(ctx.ip).blocked)) return send(401, { message: 'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.', loginRequired: true });
       console.log(JSON.stringify({ event: 'web_admin_request', operation, ip: ctx.ip, status: result.status, at: new Date().toISOString() }));
       if (result.status === 401) {

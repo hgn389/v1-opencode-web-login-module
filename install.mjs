@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import net from 'node:net';
-import { normalizeConfig, loginAddress, publicIPv4Addresses } from './config.mjs';
+import { normalizeConfig, loginAddress, ipHTTPSOrigin, publicIPv4Addresses } from './config.mjs';
 import { readResponse, protectedBackend } from './http-client.mjs';
 import { moduleFiles } from './update.mjs';
 
@@ -368,46 +368,62 @@ Usage:
   --dry-run          Show the plan without making changes or requesting a certificate
 
 Requires a running nginx.service with /etc/nginx/conf.d/*.conf enabled,
-a locally assigned public IPv4 address and inbound TCP ports 80 and 443.
+a locally assigned public IPv4 address and inbound TCP on port 80 and the
+configured gateway port (4096 by default).
 Certificate issuance is logged publicly by Let's Encrypt.
 `;
 
-function nginxIPSite(ip, port, webroot, certificate) {
-  const http = `server {
+function nginxIPChallenge(ip, webroot, origin) {
+  return `server {
     listen ${ip}:80;
     server_name ${ip};
     location ^~ /.well-known/acme-challenge/ {
         root ${webroot};
         try_files $uri =404;
     }
-    location / { ${certificate ? `return 308 https://${ip}$request_uri;` : 'return 404;'} }
+    location / { ${origin ? `return 308 ${origin}$request_uri;` : 'return 404;'} }
 }
 `;
-  if (!certificate) return http;
-  return http + `server {
-    listen ${ip}:443 ssl;
+}
+
+function nginxIPHTTPS(ip, port, certificate, httpsPort, { disabled = false, forwardedPort = false } = {}) {
+  const origin = ipHTTPSOrigin(ip, httpsPort);
+  const host = new URL(origin).host;
+  return `server {
+    listen ${ip}:${httpsPort} ssl;
     server_name ${ip};
     ssl_certificate ${certificate}/fullchain.pem;
     ssl_certificate_key ${certificate}/privkey.pem;
-    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_protocols TLSv1.2 TLSv1.3;${httpsPort !== 443 ? `
+    error_page 497 =308 ${origin}$request_uri;` : ''}
 
-    location / {
+${disabled ? '    return 404;' : `    location / {
         proxy_pass http://127.0.0.1:${port};
         proxy_http_version 1.1;
-        proxy_set_header Host ${ip};
-        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header Host ${forwardedPort ? '$http_host' : host};
+        proxy_set_header X-Forwarded-Proto https;${forwardedPort ? `
+        proxy_set_header X-Forwarded-Port ${httpsPort};` : ''}
         proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection $connection_upgrade_${port};
         proxy_buffering off;
         proxy_read_timeout 3600s;
-    }
+    }`}
 }
-map $http_upgrade $connection_upgrade_${port} {
+`;
+}
+
+function nginxUpgradeMap(port) {
+  return `map $http_upgrade $connection_upgrade_${port} {
     default upgrade;
     '' close;
 }
 `;
+}
+
+export function nginxIPSite(ip, port, webroot, certificate) {
+  return nginxIPChallenge(ip, webroot, ipHTTPSOrigin(ip, port)) +
+    nginxIPHTTPS(ip, port, certificate, port) + nginxUpgradeMap(port);
 }
 
 export function defaultCertbot() {
@@ -433,14 +449,17 @@ export async function issueIPCertificate(args) {
   const admin = JSON.parse(readFileSync(adminPath, 'utf8'));
   if (admin.name !== name) throw new Error('Administration configuration belongs to a different service');
   const previous = normalizeConfig(admin.gateway);
-  const origin = `https://${ip}`;
+  if ([80, 443, previous.backendPort].includes(previous.port)) throw new Error('Managed HTTPS needs a gateway port distinct from 80, 443 and the OpenCode backend');
+  const origin = ipHTTPSOrigin(ip, previous.port);
+  const legacyOrigin = ipHTTPSOrigin(ip, 443);
   const configured = previous.host === '127.0.0.1' && previous.publicOrigins.length === 1 &&
     previous.publicOrigins[0] === origin && previous.trustedProxies.join(',') === '127.0.0.1,::1';
-  if (!configured && (previous.publicOrigins.length || ![ip, '0.0.0.0', '127.0.0.1'].includes(previous.host) ||
+  const legacyConfigured = previous.host === '127.0.0.1' && previous.publicOrigins.length === 1 &&
+    previous.publicOrigins[0] === legacyOrigin && previous.trustedProxies.join(',') === '127.0.0.1,::1';
+  if (!configured && !legacyConfigured && (previous.publicOrigins.length || ![ip, '0.0.0.0', '127.0.0.1'].includes(previous.host) ||
       previous.trustedProxies.join(',') !== '127.0.0.1,::1')) {
     throw new Error('This gateway already uses a different origin or proxy configuration');
   }
-  if ([80, 443, previous.backendPort].includes(previous.port)) throw new Error('The gateway needs its own loopback port distinct from HTTP, HTTPS and the OpenCode backend');
 
   const certbot = path(values.certbot || defaultCertbot() || '/snap/bin/certbot', 'Certbot executable');
   const lineage = `${name}-ip`;
@@ -462,20 +481,22 @@ export async function issueIPCertificate(args) {
   accessSync(nginx, constants.X_OK);
   if (!isActive('nginx.service')) throw new Error('Start nginx.service before requesting a certificate');
 
-  const challengeSite = nginxIPSite(ip, previous.port, webroot);
+  const challengeSite = nginxIPChallenge(ip, webroot);
   const httpsSite = nginxIPSite(ip, previous.port, webroot, certificate);
   const oldPortSite = `/etc/nginx/conf.d/${name}-old-port.conf`;
-  const redirectOldPort = [ip, '0.0.0.0'].includes(previous.host);
+  const legacySite = nginxIPChallenge(ip, webroot, legacyOrigin) + nginxIPHTTPS(ip, previous.port, certificate, 443) + nginxUpgradeMap(previous.port);
   const oldPortConfig = `server {
     listen ${ip}:${previous.port} ssl;
     server_name ${ip};
     ssl_certificate ${certificate}/fullchain.pem;
     ssl_certificate_key ${certificate}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
-    error_page 497 =308 ${origin}$request_uri;
-    return 308 ${origin}$request_uri;
+    error_page 497 =308 ${legacyOrigin}$request_uri;
+    return 308 ${legacyOrigin}$request_uri;
 }
 `;
+  const disabledLegacySite = challengeSite + nginxIPHTTPS(ip, previous.port, certificate, 443, { disabled: true }) + nginxUpgradeMap(previous.port);
+  const splitPortSite = nginxIPHTTPS(ip, previous.port, certificate, previous.port, { forwardedPort: true });
   const renewalService = `[Unit]
 Description=Renew the OpenCode IP certificate
 After=network-online.target nginx.service
@@ -510,8 +531,7 @@ WantedBy=timers.target
   const lock = openSync('/run/opencode-web-login-tls.lock', constants.O_CREAT | constants.O_NOFOLLOW | constants.O_RDWR, 0o600);
   try {
     execFileSync('/usr/bin/flock', ['--nonblock', '3'], { stdio: ['ignore', 'ignore', 'pipe', lock] });
-    const expected = [[site, [challengeSite, httpsSite]], [service, [renewalService, renewalService.replace(' --no-random-sleep-on-renew', '')]], [timer, [renewalTimer]]];
-    if (redirectOldPort) expected.push([oldPortSite, [oldPortConfig]]);
+    const expected = [[site, [challengeSite, httpsSite, legacySite, disabledLegacySite]], [oldPortSite, [oldPortConfig, splitPortSite]], [service, [renewalService, renewalService.replace(' --no-random-sleep-on-renew', '')]], [timer, [renewalTimer]]];
     for (const [target, permitted] of expected) {
       secureParents(dirname(target));
       const info = lstatSync(target, { throwIfNoEntry: false });
@@ -554,20 +574,20 @@ WantedBy=timers.target
         '--deploy-hook', deployHook],
       { stdio: 'inherit', timeout: 240000 });
 
-      writeFileSync(site, httpsSite, { mode: 0o644 });
-      reloadNginx();
       if (!configured) {
         await runInstaller({ ...previous, host: '127.0.0.1', publicOrigins: [origin] });
         switched = true;
       }
-      if (redirectOldPort) {
-        writeFileSync(oldPortSite, oldPortConfig, { mode: 0o644 });
-        reloadNginx();
-      }
-      const login = await readResponse({ protocol: 'https:', hostname: ip, path: '/login' }, { timeout: 5000 });
-      if (login.status !== 200 || !login.body.includes('name="csrf"') ||
-          !login.headers['set-cookie']?.some(cookie => cookie.startsWith('__Host-opencode_csrf=') && /; Secure\b/i.test(cookie))) {
-        throw new Error('The HTTPS gateway did not return a secure login page');
+      writeFileSync(site, httpsSite, { mode: 0o644 });
+      rmSync(oldPortSite, { force: true });
+      reloadNginx();
+      const deadline = Date.now() + 15000;
+      for (;;) {
+        const login = await readResponse({ protocol: 'https:', hostname: ip, port: previous.port, agent: false, path: '/login' }, { timeout: 1500 }).catch(() => null);
+        if (login?.status === 200 && login.body.includes('name="csrf"') &&
+            login.headers['set-cookie']?.some(cookie => cookie.startsWith('__Host-opencode_csrf=') && /; Secure\b/i.test(cookie))) break;
+        if (Date.now() >= deadline) throw new Error('The HTTPS gateway did not return a secure login page');
+        await new Promise(resolve => setTimeout(resolve, 250));
       }
       writeFileSync(service, renewalService, { mode: 0o644 });
       writeFileSync(timer, renewalTimer, { mode: 0o644 });

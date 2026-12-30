@@ -60,7 +60,7 @@ html[data-panel] main>section>h1{display:none}
 <h1>SSL</h1>
 <form id="ssl-form">
 <label>Địa chỉ IPv4 công khai<select name="ip" required></select></label>
-<p class="note">Cấp chứng chỉ Let's Encrypt qua cổng 80 và bật HTTPS trên cổng 443. OpenCode sẽ khởi động lại và bạn cần đăng nhập lại.</p>
+<p class="note">Cấp chứng chỉ Let's Encrypt qua cổng 80 và bật HTTPS trên cổng đang dùng của gateway. OpenCode có thể khởi động lại và bạn có thể cần đăng nhập lại.</p>
 <label class="check"><input type="checkbox" name="agree" required><span>Tôi đồng ý với <a href="https://letsencrypt.org/repository/" target="_blank" rel="noopener">điều khoản Let's Encrypt</a> và việc ghi chứng chỉ vào nhật ký công khai.</span></label>
 <div class="actions"><button type="submit" class="primary" disabled>Cấp SSL cho IP</button></div>
 <p id="ssl-status" role="status" aria-live="polite"></p><a id="ssl-url" target="_top" hidden></a>

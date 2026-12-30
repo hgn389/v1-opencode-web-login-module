@@ -2,7 +2,7 @@ import http from 'node:http';
 import https from 'node:https';
 
 // Bound the complete exchange, including responses that arrive one byte at a time.
-export function readResponse(options, { timeout = 10000, limit = 65536, signal, body } = {}) {
+export function readResponse(options, { timeout = 10000, limit = 65536, signal, body, binary = false } = {}) {
   return new Promise((resolve, reject) => {
     let timer;
     const request = (options.protocol === 'https:' ? https : http).request({ ...options, signal }, (response) => {
@@ -15,7 +15,10 @@ export function readResponse(options, { timeout = 10000, limit = 65536, signal, 
       });
       response.once('error', reject);
       response.once('aborted', () => reject(new Error('Backend response interrupted')));
-      response.once('end', () => resolve({ status: response.statusCode, headers: response.headers, body: Buffer.concat(chunks).toString() }));
+      response.once('end', () => {
+        const data = Buffer.concat(chunks);
+        resolve({ status: response.statusCode, headers: response.headers, body: binary ? data : data.toString() });
+      });
       response.once('close', () => clearTimeout(timer));
     });
     timer = setTimeout(() => request.destroy(new Error('Backend timeout')), timeout);

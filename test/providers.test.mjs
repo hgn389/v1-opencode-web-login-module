@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { parse } from 'jsonc-parser';
 import { once } from 'node:events';
 import http from 'node:http';
-import { createAdminController, providerFileOperation, validateCustomProvider, discoverProviderModels, builtinVisibilityProviders } from '../admin-service.mjs';
+import { createAdminController, providerFileOperation, validateCustomProvider, discoverProviderModels, builtinVisibilityProviders, providerReload } from '../admin-service.mjs';
 import { createLoginServer } from '../index.mjs';
 import { SecurityStore } from '../security.mjs';
 
@@ -65,6 +65,69 @@ test('v1 provider save and export use the native config schema', () => {
     providerFileOperation(context, { action: 'restore', backup: saved.backup });
     assert.deepEqual(read().providers, []);
   } finally { f.close(); }
+});
+
+test('v1 save and import activate selected providers while preserving other filters and rollback', () => {
+  for (const action of ['save', 'import']) {
+    const f = fixture();
+    try {
+      const context = { ...f.context, major: 1, file: f.file };
+      const original = '// keep filters\n' + JSON.stringify({
+        disabled_providers: ['acme', 'unrelated-disabled'], enabled_providers: ['opencode'],
+      }) + '\n';
+      writeFileSync(f.file, original);
+      const before = providerFileOperation(context, { action: 'read' });
+      const saved = providerFileOperation(context, { action, revision: before.revision,
+        ...(action === 'save' ? { provider: provider() } : { providers: [{ ...provider(), allowHttp: false }] }) });
+      const config = parse(readFileSync(f.file, 'utf8'));
+      assert.deepEqual(config.disabled_providers, ['unrelated-disabled']);
+      assert.deepEqual(config.enabled_providers, ['opencode', 'acme']);
+      providerFileOperation(context, { action: 'restore', backup: saved.backup });
+      assert.equal(readFileSync(f.file, 'utf8'), original);
+    } finally { f.close(); }
+  }
+});
+
+test('v1 provider save waits for an asynchronous restart before probing the backend', async () => {
+  const target = provider();
+  let restarted = false;
+  await providerReload({ backendService: 'opencode-test.service', gateway: {} }, target.id, target.models, false, target.baseURL, 1, {
+    run: async () => { await sleep(10); restarted = true; },
+    credentials: () => { assert.equal(restarted, true); return { username: 'fixture', password }; },
+    probe: async ({ path }) => {
+      assert.equal(restarted, true);
+      if (path === '/api/info') return { status: 200, body: '<html>' };
+      if (path === '/global/health') return { status: 200, body: '{"healthy":true,"version":"1.19.6"}' };
+      return { status: 200, body: JSON.stringify({ all: [{ id: target.id, options: { baseURL: target.baseURL }, models: { coder: {} } }] }) };
+    },
+    wait: async () => { assert.fail('Restart must complete before polling'); },
+  });
+});
+
+test('v1 provider save waits for a slow restart and verifies the provider without restarting twice', async () => {
+  let credentialReads = 0, restarts = 0, healthChecks = 0;
+  const target = provider();
+  await providerReload({ backendService: 'opencode-test.service', gateway: {} }, target.id, target.models, false, target.baseURL, 1, {
+    run: () => { restarts++; },
+    credentials: () => {
+      if (++credentialReads < 3) throw new Error('Service process not ready');
+      return { username: 'fixture', password };
+    },
+    probe: async ({ path }) => {
+      if (path === '/api/info') return { status: 200, body: '<html>' };
+      if (path === '/global/health') {
+        if (++healthChecks < 12) throw new Error('Server not listening');
+        return { status: 200, body: JSON.stringify({ healthy: true, version: '1.19.6' }) };
+      }
+      assert.equal(path, '/provider');
+      return { status: 200, body: JSON.stringify({ all: [{
+        id: target.id, options: { baseURL: target.baseURL }, models: { coder: {} },
+      }] }) };
+    },
+    wait: async () => {},
+  });
+  assert.equal(restarts, 1);
+  assert.equal(healthChecks, 12);
 });
 
 test('v1 visibility uses the active provider catalog and returns only model identities', async () => {
@@ -285,7 +348,7 @@ test('provider jobs use session authorization and require acknowledgement, seria
     const code = join(f.directory, 'code'); mkdirSync(code); writeFileSync(join(code, 'package.json'), '{"version":"1.1.2-beta"}');
     const stateDir = join(f.directory, 'state');
     const controller = createAdminController({ installDirectory: code }, { stateDir, password: () => password, providerContext: async () => f.context, providerWorker: async (context, request) => providerFileOperation(context, request), providerExists: async () => false,
-      providerReload: async id => { reloads++; if (fail && id) throw new Error('Injected reload failure'); },
+      providerReload: async (id, models, remove) => { assert.equal(id, 'acme'); reloads++; if (fail && !remove) throw new Error('Injected reload failure'); },
     });
     try {
       const status = await controller.call({ operation: 'providers-status' });
@@ -297,6 +360,7 @@ test('provider jobs use session authorization and require acknowledgement, seria
       for (let attempt = 0; attempt < 50; attempt++) { if ((await controller.call({ operation: 'status' })).job.phase !== 'running') break; await sleep(20); }
       const result = await controller.call({ operation: 'providers-status' }); assert.equal(result.job.phase, fail ? 'failed' : 'succeeded');
       assert.equal(result.providers.providers.length, fail ? 0 : 1); assert.equal(reloads, fail ? 2 : 1);
+      assert.equal(result.job.recoveryRequired, false);
       assert(!JSON.stringify(result).includes(apiKey)); assert(!readFileSync(join(stateDir, 'job.json'), 'utf8').includes(apiKey));
     } finally { f.close(); }
   }
@@ -359,4 +423,97 @@ test('provider API enforces authentication, origin, CSRF and field restrictions;
       const response = await request(path); const text = await response.text(); assert.equal(response.status, 200); assert(!text.includes(apiKey)); assert(!text.includes('isolated-header-value')); assert(text.includes('coder')); assert(!response.headers.has('etag'));
     }
   } finally { store.close(); await gateway.close(); helper.closeAllConnections(); backend.closeAllConnections(); await Promise.all([new Promise(done => helper.close(done)), new Promise(done => backend.close(done))]); f.close(); }
+});
+
+test('v1 retries a transient catalog failure after health is ready and stops immediately on denied access', async () => {
+  const target = provider();
+  for (const denied of [false, true]) {
+    let catalogs = 0, restarts = 0;
+    const result = providerReload({ gateway: {} }, target.id, target.models, false, target.baseURL, 1, {
+      run: () => { restarts++; }, wait: async () => {}, credentials: () => ({ username: 'fixture', password }),
+      probe: async ({ path }) => {
+        if (path === '/api/info') return { status: 200, body: '<html>' };
+        if (path === '/global/health') return { status: 200, body: '{"healthy":true,"version":"1.0.0"}' };
+        catalogs++;
+        if (denied) return { status: 403 };
+        if (catalogs === 1) throw new Error('Connection interrupted');
+        if (catalogs === 2) return { status: 503 };
+        return { status: 200, body: JSON.stringify({ all: [{ id: target.id, options: { baseURL: target.baseURL }, models: { coder: {} } }] }) };
+      },
+    });
+    if (denied) await assert.rejects(result); else await result;
+    assert.equal(catalogs, denied ? 1 : 3); assert.equal(restarts, 1);
+  }
+});
+
+test('manual saves enforce provider and model limits and allow edits at capacity', () => {
+  const f = fixture(), context = { ...f.context, major: 1 };
+  const entry = { npm: '@ai-sdk/openai-compatible', name: 'Existing', options: { baseURL: provider().baseURL }, models: { coder: {} } };
+  const save = input => providerFileOperation(context, { action: 'save', provider: input, revision: providerFileOperation(context, { action: 'read' }).revision });
+  try {
+    const providers = Object.fromEntries(Array.from({ length: 100 }, (_, i) => ['custom-' + i, entry]));
+    const old = JSON.stringify({ provider: providers }); writeFileSync(f.file, old);
+    assert.throws(() => save(provider()), /100 providers/); assert.equal(readFileSync(f.file, 'utf8'), old);
+    assert.equal(save({ ...provider(), id: 'custom-99' }).status, 200);
+    const models = Object.fromEntries(Array.from({ length: 1999 }, (_, i) => ['model-' + i, {}]));
+    writeFileSync(f.file, JSON.stringify({ provider: { other: { ...entry, models }, acme: entry } }));
+    assert.throws(() => save({ ...provider(), models: [{ id: 'coder' }, { id: 'extra' }] }), /2000 models/);
+    assert.equal(save(provider()).status, 200);
+  } finally { f.close(); }
+});
+
+test('alternate default models survive provider edits and credentials stay scoped to their endpoint', async () => {
+  const f = fixture(), context = { ...f.context, major: 1 };
+  const read = () => providerFileOperation(context, { action: 'read' });
+  try {
+    writeFileSync(f.file, JSON.stringify({ small_model: 'acme/coder', provider: { acme: {
+      npm: '@ai-sdk/openai-compatible', env: ['FIXTURE_API_KEY'], options: { baseURL: provider().baseURL, apiKey: '{env:FIXTURE_API_KEY}' }, models: { coder: {} },
+    } } }));
+    const revision = read().revision; let requests = 0;
+    await assert.rejects(discoverProviderModels(context, { provider: { ...provider(), apiKey: '' }, revision }, {
+      request: async () => { requests++; }, lookup: async () => [],
+    }), /API key/);
+    assert.equal(requests, 0);
+    assert.throws(() => providerFileOperation(context, { action: 'remove', id: 'acme', revision }), /mặc định/);
+    assert.throws(() => providerFileOperation(context, { action: 'save', provider: { ...provider(), models: [{ id: 'other' }] }, revision }), /mặc định/);
+    assert.equal(providerFileOperation(context, { action: 'save', provider: { ...provider(), baseURL: 'https://changed.example/v1' }, revision }).status, 200);
+    const data = JSON.parse(readFileSync(f.file)); assert.deepEqual(data.provider.acme.env, []); assert.equal(data.small_model, 'acme/coder');
+  } finally { f.close(); }
+});
+
+test('a poll started before a provider job finishes cannot report success alongside a stale list', async () => {
+  const f = fixture(), stateDir = join(f.directory, 'state'), file = join(stateDir, 'job.json');
+  writeFileSync(join(f.directory, 'package.json'), '{"version":"1.0.0"}');
+  const entered = Promise.withResolvers(), resume = Promise.withResolvers();
+  const controller = createAdminController({ installDirectory: f.directory }, { stateDir, providerContext: async () => f.context,
+    providerWorker: async () => ({ status: 200, supported: true, providers: [] }),
+    visibilityProviders: async () => { entered.resolve(); await resume.promise; return []; },
+  });
+  try {
+    writeFileSync(file, JSON.stringify({ type: 'providers', id: 'first', phase: 'running', started: Date.now() }));
+    const pending = controller.call({ operation: 'providers-status' }); await entered.promise;
+    writeFileSync(file, JSON.stringify({ type: 'providers', id: 'first', phase: 'succeeded' }));
+    resume.resolve();
+    assert.equal((await pending).job.phase, 'running');
+    assert.equal((await controller.call({ operation: 'providers-status' })).job.phase, 'succeeded');
+    writeFileSync(file, JSON.stringify({ type: 'providers', id: 'second', phase: 'running', started: Date.now() - 16 * 60000, recoveryRequired: true }));
+    const { job } = await controller.call({ operation: 'status' });
+    assert.equal(job.id, 'second'); assert.equal(job.phase, 'failed'); assert.equal(job.recoveryRequired, true);
+  } finally { resume.resolve(); f.close(); }
+});
+
+test('admin restart releases a provider job interrupted before writes and retains uncertain recovery state', async () => {
+  const f = fixture(), stateDir = join(f.directory, 'state');
+  try {
+    mkdirSync(stateDir, { mode: 0o700 });
+    writeFileSync(join(f.directory, 'package.json'), '{"version":"1.0.0"}');
+    for (const recoveryRequired of [false, true, undefined]) {
+      const stored = { type: 'providers', id: 'interrupted', phase: 'running', started: Date.now(), recoveryRequired };
+      writeFileSync(join(stateDir, 'job.json'), JSON.stringify(stored), { mode: 0o600 });
+      const controller = createAdminController({ installDirectory: f.directory }, { stateDir });
+      const { job } = await controller.call({ operation: 'status' });
+      assert.equal(job.phase, 'failed'); assert.equal(job.id, stored.id);
+      assert.equal(job.recoveryRequired, recoveryRequired !== false);
+    }
+  } finally { f.close(); }
 });

@@ -187,3 +187,74 @@ test('installer rejects unsafe systemd paths and administrative CLI rejects surp
     assert.match(result.stderr, /Invalid command arguments/);
   }
 });
+
+test('v1 model catalogs coalesce reads and revalidate reuse for each session and workspace', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'gateway-catalog-'));
+  let calls = 0, status = 200, revision = 1, hold = Promise.withResolvers();
+  const catalog = { all: [{ id: 'custom', options: { apiKey: 'fixture-credential' }, models: { local: { name: 'Local' } } }], connected: ['custom'], description: 'x'.repeat(8192) };
+  const backend = http.createServer(async (req, res) => {
+    if (req.url.startsWith('/config/providers')) {
+      res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify({ providers: [], revision })); return;
+    }
+    if (req.url === '/config' && req.method === 'PATCH') { res.writeHead(204); res.end(); return; }
+    calls++;
+    await hold.promise;
+    res.writeHead(status, { 'content-type': 'application/json', vary: 'Origin', etag: 'before-redaction' });
+    res.end(JSON.stringify(catalog));
+  });
+  const backendPort = await listen(backend), port = await freePort(), origin = 'http://127.0.0.1:' + port;
+  const statePath = join(dir, 'state.sqlite'), gateway = createLoginServer({ port, backendPort, statePath });
+  const store = new SecurityStore(statePath);
+  const session = () => store.createSession(store.basicCredential('opencode', 'fixture-password', origin), origin);
+  const first = session(), second = session();
+  const get = (token, query = '', encoding = 'gzip', headers = {}) => fetch(origin + '/provider' + query, {
+    headers: { cookie: 'opencode_login_' + port + '=' + token, 'accept-encoding': encoding, ...headers },
+  });
+  try {
+    await gateway.listen();
+    const pending = [get(first), get(first), get(second), get(first, '?directory=demo')];
+    for (let i = 0; i < 100 && calls < 3; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    hold.resolve();
+    for (const reply of await Promise.all(pending)) {
+      assert.equal(reply.status, 200);
+      assert.equal(reply.headers.get('content-encoding'), 'gzip');
+      assert.match(reply.headers.get('vary'), /Origin, Accept-Encoding/);
+      assert.equal(reply.headers.get('cache-control'), 'no-store');
+      assert.equal(reply.headers.get('etag'), null);
+      const body = await reply.json();
+      assert.equal(body.all[0].options.apiKey, '[redacted]');
+      assert.deepEqual(body.all[0].models, catalog.all[0].models);
+    }
+    assert.equal(calls, 3);
+    const plain = await get(first, '', 'gzip;q=0, identity');
+    assert.equal(plain.headers.get('content-encoding'), null);
+    assert.equal((await plain.json()).connected[0], 'custom');
+    assert.equal(calls, 4);
+    assert.deepEqual((await (await get(first)).json()).connected, ['custom']);
+    assert.equal(calls, 4);
+    for (const referer of [origin + '/session/first', origin + '/session/second']) {
+      const reply = await get(first, '', 'gzip', { referer, priority: 'u=1', 'sec-fetch-site': 'same-origin' });
+      assert.equal(reply.status, 200);
+      assert.deepEqual((await reply.json()).connected, ['custom']);
+    }
+    assert.equal(calls, 4, 'Session-page navigation metadata must not fragment the catalog cache');
+    revision++;
+    assert.deepEqual((await (await get(first)).json()).connected, ['custom']);
+    assert.equal(calls, 5);
+    await fetch(origin + '/config', { method: 'PATCH', headers: { cookie: 'opencode_login_' + port + '=' + first, origin } });
+    assert.deepEqual((await (await get(first)).json()).connected, ['custom']);
+    assert.equal(calls, 6);
+    revision++;
+    hold = Promise.withResolvers();
+    const revoked = get(first);
+    for (let i = 0; i < 100 && calls < 7; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    store.revoke(first); hold.resolve();
+    assert.equal((await revoked).status, 401);
+    status = 401;
+    assert.equal((await get(second)).status, 401);
+    assert.equal(store.session(second, origin), undefined);
+  } finally {
+    hold.resolve(); store.close(); await gateway.close(); backend.closeAllConnections();
+    await new Promise(resolve => backend.close(resolve)); rmSync(dir, { recursive: true, force: true });
+  }
+});

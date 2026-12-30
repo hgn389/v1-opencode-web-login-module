@@ -83,6 +83,10 @@ export function loginAddress(config) {
   return config.localOrigin + '/login';
 }
 
+export function ipHTTPSOrigin(ip, port) {
+  return new URL(`https://${ip}:${port}`).origin;
+}
+
 export function publicIPv4Addresses() {
   return Object.values(networkInterfaces()).flat().filter(address => !address.internal && isIPv4(address.address))
     .map(address => address.address).filter(ip => {
