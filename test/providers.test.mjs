@@ -67,6 +67,40 @@ test('v1 provider save and export use the native config schema', () => {
   } finally { f.close(); }
 });
 
+test('model input capabilities round-trip through save, edit, export and import', () => {
+  const f = fixture();
+  try {
+    const context = { ...f.context, major: 1, file: f.file };
+    writeFileSync(f.file, '{}\n');
+    const read = () => providerFileOperation(context, { action: 'read' });
+    const input = provider();
+    input.models[0].attachment = true;
+    input.models[0].modalities = { input: ['text', 'image', 'audio', 'video', 'pdf'], output: ['text', 'audio'] };
+    providerFileOperation(context, { action: 'save', revision: read().revision, provider: input });
+    assert.deepEqual(read().providers[0].models, input.models);
+    const exported = providerFileOperation(context, { action: 'export', includeSecrets: false }).backup.providers[0];
+    assert.deepEqual(exported.models, input.models);
+    providerFileOperation(context, { action: 'import', revision: read().revision, providers: [{ ...exported, id: 'copy' }] });
+    assert.deepEqual(read().providers.find(item => item.id === 'copy').models, input.models);
+    input.models[0].modalities = { input: ['text'] };
+    input.models[0].attachment = false;
+    providerFileOperation(context, { action: 'save', revision: read().revision, provider: input });
+    const saved = parse(readFileSync(f.file, 'utf8')).provider.acme.models.coder;
+    assert.equal(saved.attachment, false);
+    assert.deepEqual(saved.modalities, { input: ['text'], output: ['text', 'audio'] });
+    const unchanged = { ...input, models: [{ id: 'coder', name: 'Renamed display' }] };
+    providerFileOperation(context, { action: 'save', revision: read().revision, provider: unchanged });
+    assert.deepEqual(read().providers[0].models[0].modalities, saved.modalities);
+    input.models[0].modalities = { input: ['image'], output: [] };
+    providerFileOperation(context, { action: 'save', revision: read().revision, provider: input });
+    assert.deepEqual(providerFileOperation(context, { action: 'export', includeSecrets: false }).backup.providers[0].models[0].modalities, input.models[0].modalities);
+    for (const modalities of [null, { input: ['invalid'] }, { input: ['image', 'image'] }, { input: [] }, { input: 'image' }, { secret: ['text'] }]) {
+      assert.throws(() => validateCustomProvider({ ...input, models: [{ id: 'coder', modalities }] }), /modalities/);
+    }
+    assert.throws(() => validateCustomProvider({ ...input, models: [{ id: 'coder', attachment: 'true' }] }), /boolean/);
+  } finally { f.close(); }
+});
+
 test('v1 save and import activate selected providers while preserving other filters and rollback', () => {
   for (const action of ['save', 'import']) {
     const f = fixture();

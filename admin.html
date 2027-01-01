@@ -42,6 +42,7 @@ details.provider-visibility-group{display:block}details.provider-visibility-grou
 #general-page summary{padding:12px 16px;cursor:pointer;font-weight:600}
 #general-page iframe{display:block;width:100%;border:0}
 html[data-panel] main>section>h1{display:none}
+.provider-model-row .model-capabilities{grid-column:2 / -1;display:flex;flex-wrap:wrap;gap:6px 14px;min-width:0;margin:0;padding:5px 8px;border:1px solid var(--border);border-radius:4px}.model-capabilities legend{font-size:11px;color:var(--muted);padding:0 4px}.model-capabilities label.check{display:inline-flex;align-items:center;font-size:12px!important;gap:5px!important}@media(max-width:540px){.provider-model-row .model-capabilities{grid-column:1 / -1}.provider-model-row .model-capabilities label.check{grid-column:auto}}
 </style>
 <script src="/web-login/admin-ui.js" type="module"></script>
 </head>
@@ -158,6 +159,7 @@ html[data-panel] main>section>h1{display:none}
 <div class="actions provider-model-toolbar"><button id="provider-scan-models" type="button"><span data-i18n="m274">Quét model</span></button><button id="provider-select-all" type="button"><span data-i18n="m275">Select All</span></button><button id="provider-uncheck-all" type="button"><span data-i18n="m276">Uncheck All</span></button><button id="provider-delete-models" class="provider-list-delete" type="button" disabled>Delete</button><label class="model-visibility provider-model-bulk"><span class="model-field-caption" data-i18n="m286">Hiển thị trong bộ chọn</span><input id="provider-model-visibility-all" type="checkbox" role="switch" aria-label="Show selected models in model selector"><span class="model-switch-track" aria-hidden="true"></span></label></div>
 <p id="provider-scan-status" class="note" role="status" aria-live="polite"></p>
 <p id="provider-model-count" class="note" role="status" aria-live="polite"></p>
+<p class="note">Input types are declarations, not API capability detection. New models enable Text, Image, Audio, Video and PDF by default. Enable only types supported by the model, provider API and OpenCode adapter. Output capabilities are preserved.</p>
 <div id="provider-models"></div>
 <div class="actions"><button id="provider-add-model" type="button"><span data-i18n="m278">Thêm model</span></button></div>
 </fieldset>

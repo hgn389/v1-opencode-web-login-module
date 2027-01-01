@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.3 (2027-01-01)
+
+- Preserve existing input declarations when editing a provider without changing its input checkboxes.
+- Allow selecting non-text inputs without forcing Text on; reject an empty selection before submission.
+- Stop inserting text output declarations while editing input types and allow empty output lists in backups.
+
+## 1.1.2 (2027-01-01)
+
+- Add per-model input capability checkboxes for Text, Image, Audio, Video and PDF. All input types are selected for newly added or discovered models.
+- Preserve model capabilities through editing, provider import and export; validate capability declarations before writing configuration.
+- Preserve existing output capability declarations and unrelated model settings.
+
 ## 1.1.1 (2026-12-30)
 
 - Managed IP certificates serve HTTPS on the configured gateway port (4096 by default) and reserve port 80 for ACME validation and redirects.

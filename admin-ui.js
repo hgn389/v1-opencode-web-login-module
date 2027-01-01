@@ -606,10 +606,22 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     const remove = document.createElement('button'); remove.type = 'button'; remove.className = 'model-remove'; remove.textContent = '×'; i18n.attr(remove, 'aria-label', 'Bỏ model'); i18n.attr(remove, 'title', 'Bỏ model');
     remove.addEventListener('click', () => {
       if (modelRows().length > 1) row.remove();
-      else { row.querySelectorAll('[data-model-field]').forEach(input => { input.value = ''; }); checkbox.checked = true; visibility.checked = false; labelVisibility(); row.querySelector('[data-model-field=id]').required = true; }
+      else { row.querySelectorAll('[data-model-field]').forEach(input => { input.value = ''; }); row.querySelectorAll('[data-model-modality]').forEach(input => { input.checked = true; }); row.dataset.capabilitiesChanged = 'true'; checkbox.checked = true; visibility.checked = false; labelVisibility(); row.querySelector('[data-model-field=id]').required = true; }
       providerForm.elements.acknowledge.checked = false; lockProvider(); modelCount(); i18n.prune();
     });
     row.append(remove); container.append(row);
+    const capabilities = document.createElement('fieldset'); capabilities.className = 'model-capabilities';
+    const legend = document.createElement('legend'); legend.textContent = 'Input types'; capabilities.append(legend);
+    const existingModel = providerData?.providers?.find(provider => provider.id === selectedProviderId)?.models?.some(saved => saved.id === model.id);
+    const inputs = model.modalities?.input || (existingModel ? (model.attachment ? ['text', 'image'] : ['text']) : ['text', 'image', 'audio', 'video', 'pdf']);
+    row.dataset.capabilitiesChanged = String(!existingModel);
+    for (const [type, title] of [['text', 'Text'], ['image', 'Image'], ['audio', 'Audio'], ['video', 'Video'], ['pdf', 'PDF']]) {
+      const label = document.createElement('label'); label.className = 'check';
+      const input = document.createElement('input'); input.type = 'checkbox'; input.dataset.modelModality = type; input.checked = inputs.includes(type);
+      input.addEventListener('change', () => { row.dataset.capabilitiesChanged = 'true'; providerForm.elements.acknowledge.checked = false; lockProvider(); });
+      label.append(input, document.createTextNode(title)); capabilities.append(label);
+    }
+    row.append(capabilities);
   }
   function chooseModels(selected) {
     for (const row of modelRows()) { row.querySelector('[data-model-selected]').checked = selected; row.querySelector('[data-model-field=id]').required = selected; }
@@ -738,8 +750,12 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
     const visibility = { id, remove, choices: remove ? [] : modelRows().filter(row => row.querySelector('[data-model-selected]').checked && (row.dataset.visibilityChanged === 'true' || !existingIDs.has(row.querySelector('[data-model-field=id]').value.trim()))).map(row => ({ modelID: row.querySelector('[data-model-field=id]').value.trim(), visible: row.querySelector('[data-model-visible]').checked })) };
     if (remove) fields.id = id;
     else fields.provider = { id, name: providerForm.elements.providerName.value.trim(), baseURL: providerForm.elements.baseURL.value.trim(), apiKey: providerForm.elements.apiKey.value.trim(), clearKey: providerForm.elements.clearKey.checked, allowHttp: providerForm.elements.allowHttp.checked,
-      models: modelRows().filter(row => row.querySelector('[data-model-selected]').checked).map(row => Object.fromEntries([...row.querySelectorAll('[data-model-field]')].map(input => [input.dataset.modelField, input.value.trim()]))) };
+      models: modelRows().filter(row => row.querySelector('[data-model-selected]').checked).map(row => {
+        const input = [...row.querySelectorAll('[data-model-modality]')].filter(input => input.checked).map(input => input.dataset.modelModality);
+        return { ...Object.fromEntries([...row.querySelectorAll('[data-model-field]')].map(input => [input.dataset.modelField, input.value.trim()])), ...(row.dataset.capabilitiesChanged === 'true' ? { attachment: input.some(type => type !== 'text'), modalities: { input } } : {}) };
+      }) };
     if (!remove && !fields.provider.models.length) { message('Hãy chọn ít nhất một model trước khi lưu nhà cung cấp.'); return; }
+    if (!remove && fields.provider.models.some(model => model.modalities && !model.modalities.input.length)) { message('Select at least one input type for each selected model.'); return; }
     busy = true; providerSubmitting = true; providerError = ''; lockProvider();
     i18n.text(document.querySelector('#provider-job'), 'Đang xử lý một tác vụ quản trị. Vui lòng chờ.');
     try {
@@ -774,7 +790,12 @@ import { modelPreferenceKey, readModelPreferences, modelVisible, saveModelVisibi
       if (!Array.isArray(provider.models) || !provider.models.length || provider.models.length > maximumProviderModels) fail();
       const modelIDs = new Set();
       for (const model of provider.models) {
-        if (!object(model, ['id', 'name']) || !text(model.id, 128) || model.name !== undefined && model.name !== '' && !text(model.name, 128) || modelIDs.has(model.id)) fail();
+        if (!object(model, ['id', 'name', 'attachment', 'modalities']) || !text(model.id, 128) || model.name !== undefined && model.name !== '' && !text(model.name, 128) || modelIDs.has(model.id)) fail();
+        if (model.attachment !== undefined && typeof model.attachment !== 'boolean') fail();
+        if (model.modalities !== undefined) {
+          if (!object(model.modalities, ['input', 'output'])) fail();
+          for (const [direction, values] of Object.entries(model.modalities)) if (!Array.isArray(values) || direction === 'input' && !values.length || values.length > 5 || new Set(values).size !== values.length || values.some(value => !['text', 'image', 'audio', 'video', 'pdf'].includes(value))) fail();
+        }
         modelIDs.add(model.id);
       }
       models += provider.models.length;

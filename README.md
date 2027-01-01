@@ -3,7 +3,11 @@
 A standalone login and security gateway in front of OpenCode. It connects to the OpenCode HTTP API without modifying OpenCode's source files. The systemd installer also enables a separate privileged administration service.
 
 Repository: [hgn389/v1-opencode-web-login-module](https://github.com/hgn389/v1-opencode-web-login-module).
-Current package version: **1.1.1**.
+Current package version: **1.1.3**.
+
+Version 1.1.3 preserves input declarations unless their checkboxes change and never inserts output declarations when editing input types. Text can be unchecked for non-text models; select at least one input type. Empty output lists are supported in backups.
+
+Version 1.1.2 adds per-model **Input types** checkboxes: Text, Image, Audio, Video and PDF. Newly added and discovered models select all five by default. Existing models use their saved declarations. These settings declare capabilities; actual processing depends on the upstream model, API and OpenCode adapter. Output declarations and unrelated model settings are preserved. Provider backups retain optional `attachment` and `modalities` fields; older backups without these fields remain supported.
 
 Version 1.1.1 fixes the **Save provider** dialog getting stuck during an OpenCode restart. The dialog tracks the submitted change across a temporary disconnect. If the change fails, the module checks that OpenCode has returned to the previous provider configuration before reporting recovery. The chat model picker also transfers compressed provider catalogs and checks the active configuration before reusing a recent result.
 
@@ -225,8 +229,8 @@ git diff --check
 The packaging command runs `npm pack --ignore-scripts`, validates the entire archive through the real updater (including exact runtime manifest, package identity and dependency locks), then writes:
 
 ```text
-v1-opencode-web-login-module-1.1.1.tgz
-v1-opencode-web-login-module-1.1.1.tgz.sha256
+v1-opencode-web-login-module-1.1.3.tgz
+v1-opencode-web-login-module-1.1.3.tgz.sha256
 ```
 
 Only files in the updater allowlist may appear. Tests, packaging scripts, repository metadata and operational state are excluded. The README, font and existing license notices remain included. Dependencies are fetched from npm at installation, not bundled from local `node_modules`.
@@ -236,8 +240,8 @@ Publication is a separate, explicitly authorized step: create a matching version
 After an authorized release exists, users can download both attachments from the repository's release page and verify before installation:
 
 ```sh
-sha256sum --check v1-opencode-web-login-module-1.1.1.tgz.sha256
-sudo npm install -g --ignore-scripts ./v1-opencode-web-login-module-1.1.1.tgz
+sha256sum --check v1-opencode-web-login-module-1.1.3.tgz.sha256
+sudo npm install -g --ignore-scripts ./v1-opencode-web-login-module-1.1.3.tgz
 opencode-web-login --help
 ```
 
